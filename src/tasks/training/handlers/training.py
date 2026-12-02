@@ -136,6 +136,13 @@ class TrainingHandlers:
 
         同一页最多点 3 下：点完游戏要放过场，这一拍 OCR 可能还是旧帧；
         不限次数就会变成连点（用户 2026-11-02 说的「空点击」）。
+
+        2026-11-28 实跑（`logs/1128-110420_第3局_野上泷/debug/1128-121901_noresp3s/`）：
+        界面/动画切换后约 1 秒内的点击会被游戏**丢弃** —— 第 1 下、第 3 下都点在
+        元素出现 0.2 秒内，页面纹丝不动；第 2 下等了 1.4 秒才生效。
+        被丢弃的点击也计进「最多 3 下」→ 配额烧光后 handler 只等不点，卡 70 分钟。
+        所以点完**下一拍先裁决**：按钮还在且没进动画 = 这一下被吞，**不计次**，
+        等一拍再点（正好越过输入锁）；只有真的进入动画才计数。
         """
         if self.match_text(texts, labels.NOTE_STUDY_MARKS) is None:
             return False
@@ -145,14 +152,25 @@ class TrainingHandlers:
         if (page_signatures.page_has(self, texts, "note_select")
                 or page_signatures.page_has(self, texts, "equipment")):
             return False
+        study = self.exact_text(texts, labels.BUTTONS["study"])
         clicked = getattr(self, "_note_study_clicks", 0)
-        if self.exact_text(texts, labels.BUTTONS["study"]) is not None:
+        # 上一拍点过：这一拍裁决那一下有没有被游戏吞掉（见 docstring）。
+        if getattr(self, "_note_study_pending", False):
+            self._note_study_pending = False
+            if study is not None and clicked > 0:
+                self._note_study_clicks = clicked - 1
+                self.log_debug("笔记学习：上一次点击被吞（页面没进入动画）→ "
+                               "不计次，等一拍重试")
+                self.sleep(0.5)
+                return True
+        if study is not None:
             if clicked >= 3:
                 self.log_debug("笔记学习页：本页已点 3 下「学习」，等过场")
                 self.sleep(0.5)
                 return True
             self._note_study_wait = 0
             self._note_study_clicks = clicked + 1
+            self._note_study_pending = True
             self.click_button("study", texts=texts, after_sleep=0.8)
             self.log_info(f"笔记学习：点「学习」完成触发事件（第 {clicked + 1} 下）")
             return True
@@ -548,6 +566,10 @@ class TrainingHandlers:
         self.log_info("候选科目（小人 " + ("、".join(with_team) if with_team else "无")
                       + "｜圈亮 " + ("、".join(ring_hit) if ring_hit else "无")
                       + "｜当前 " + (current or "无") + "）：" + "、".join(candidates))
+        # 2026-12-02：圈亮却不认小人 = 最可能被跳过的漏检，留一帧给事后核对。
+        missed = [n for n in ring_hit if n not in with_team]
+        if missed:
+            self.dump_candidate_frame(texts, "圈亮无小人:" + "、".join(missed))
 
         # 当前已经选中的科目（右边有「决定」的那一行）不要点：点它有直接开练的风险。
         # 它的预览信息直接读当前帧（彩虹边框在开页第一帧就有，器材卡随后出现）。
@@ -1013,6 +1035,8 @@ class TrainingHandlers:
     # 卡底的体力消耗（⚡20 / ⚡0 / ⚡10）：OCR 读成「B 20」「B10」或纯数字。
     BREATH_COST_RE = re.compile(r"(\d+)\s*$")
     BREATH_COST_ROW = (0.60, 0.72)             # 1549x871 实测 y=567~621
+    BREATH_SETTLE_TICKS = 1                    # 头一拍只观察，不点卡
+    BREATH_SETTLE_SLEEP = 0.3
 
     def handle_breath_difficulty(self, texts):
         """憋气难度页：先选**时长最长**的那档卡，再点「确定」。
@@ -1035,6 +1059,14 @@ class TrainingHandlers:
         """
         if self.match_text(texts, self.BREATH_MARKS) is None:
             return False
+        # 页面刚淡入时卡片还在滑入，这一拍点卡必空（2026-11-30 18:57 实跑：
+        # 读到页面后 0.15 秒点卡，卡片没选中 → 确定连点两次无效 → 降档）。
+        # 头一拍只等，下一拍再选卡（同 handle_boost_training / handle_stock_pick）。
+        self._breath_ticks = getattr(self, "_breath_ticks", 0) + 1
+        if self._breath_ticks <= self.BREATH_SETTLE_TICKS:
+            self.log_info("憋气难度页：头一拍先不点（卡片还在淡入）→ 等一拍")
+            self.sleep(self.BREATH_SETTLE_SLEEP)
+            return True
         if not getattr(self, "_breath_picked", False):
             cards = [(int(m.group(1)), t) for t in texts
                      for m in [self.BREATH_CARD_RE.search(t.name.strip())] if m]

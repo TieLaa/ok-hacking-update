@@ -4,6 +4,7 @@
 禁止在这里 import TrainingTask（循环依赖），需要类时用 handler.__name__ 判断。
 """
 
+import os
 import re
 
 import cv2
@@ -26,6 +27,9 @@ from src.tasks.training.constants import SHOP_ITEMS, STYLE_ALIASES
 # 所以两者都取 0.20 作下限，金框再加「明显高于其它行中位数」这一条。
 GOLD_RING_MIN = 0.20
 GOLD_RING_FACTOR = 2.0
+# 金框行的小人模板匹配下限（2026-12-02，48 张人工标注）：
+# 真小人 0.76~0.88，纯金框右端 0.13~0.26，0.5 是两者中线。
+MATE_ICON_MATCH_MIN = 0.5
 # 金框像素的**颜色**判据（2026-11-02，用户报「最后一个意识有金框没识别到」）。
 #
 # 事故复盘（最后一局 23:59:57，日志原文）：
@@ -669,20 +673,35 @@ class TrainingParsersMixin:
             if 0.15 <= cx <= 0.58 and 0.38 <= cy <= 0.82:
                 prices.append((price, t))
 
-        names = []
+        # 卡名、售罄标签、剩余数量都按**列**收集：商品卡纵向依次是
+        # 名字（0.277/0.543）→ 剩余：N → 价格位（0.479/0.746）。
+        # 售罄时价格位是「已售罄」，没有价格数字 —— 旧版只看价格，
+        # 售罄卡直接消失；补件逻辑又按名字把 0 元现金补回来（2026-11-28
+        # 实跑：已售罄的「老板的馈赠」被补成 0 元，每拍优先点它，实际点
+        # 购买条买走的是右侧停着的上一件）。
+        names, sold, stock = [], [], []
         for t in texts:
             s = t.name.strip()
             cx = (t.x + t.width / 2) / self.width
             cy = (t.y + t.height / 2) / self.height
-            if not (0.15 <= cx <= 0.58 and 0.18 <= cy <= 0.62):
+            if not (0.15 <= cx <= 0.58 and 0.18 <= cy <= 0.82):
                 continue
-            if "剩余" in s or "时间" in s or "商店" in s:
+            if "售罄" in s or "售磬" in s:
+                sold.append(t)
+                continue
+            if "剩余" in s:
+                stock.append(t)
+                continue
+            if cy > 0.62:
+                continue
+            if "时间" in s or "商店" in s:
                 continue
             if not (2 <= len(s) <= 12):
                 continue
             if not any("\u4e00" <= ch <= "\u9fff" for ch in s):
                 continue
             names.append(t)
+        states = {id(n): self.shop_card_state(n, sold, stock) for n in names}
 
         items = []
         for price, pt in prices:
@@ -709,6 +728,7 @@ class TrainingParsersMixin:
                 # 卡名行没读到（淡入/被裁）→ 退回同列最靠上的框
                 name = min(near, key=lambda n: n.y)
             quality, qh, qs = self.card_quality(name, pt)
+            sold_out, stock_n = states[id(name)]
             items.append({
                 "name": name.name.strip(),
                 "price": price,
@@ -718,6 +738,8 @@ class TrainingParsersMixin:
                 # 点名称和价格之间的卡片图，避免点到价格/数量
                 "x": int(name.x + name.width / 2),
                 "y": int((name.y + name.height / 2 + pt.y) / 2),
+                "sold_out": sold_out,
+                "stock": stock_n,
             })
         # 0 元现金类（老板的馈赠 / 大乐透）：价格是极小的「0」，OCR 偶尔读不到，
         # 整件就会丢掉 —— 2026-11-20 18:59 实跑：先买了 130 金卡，下一拍才看到
@@ -727,6 +749,8 @@ class TrainingParsersMixin:
             s = n.name.strip()
             if s in priced or s not in SHOP_ITEMS:
                 continue
+            if states[id(n)][0]:
+                continue                    # 已售罄：名字读到了也不能按表价补件
             cat, price, _val = SHOP_ITEMS[s]
             if cat != "cash":
                 continue
@@ -739,6 +763,8 @@ class TrainingParsersMixin:
                 "x": int(n.x + n.width / 2),
                 "y": int(n.y + n.height / 2),
             })
+        # 售罄卡不进 items：下游（读详情 / pick / 购买）只处理在售商品。
+        items = [i for i in items if not i.get("sold_out")]
         if len(items) > self.SHOP_MAX_ITEMS:
             # 超容量说明布局变了（强化又加格子？）——不做截断，截断可能把最贵的丢掉，
             # 但必须喊一声，否则就是静默少买/买错。
@@ -750,6 +776,33 @@ class TrainingParsersMixin:
         # 行距约 0.27 屏高，按 0.15 分桶不会把两行混在一起。
         items.sort(key=lambda i: (round(i["y"] / self.height / 0.15), i["x"]))
         return items
+
+    def shop_card_state(self, name_box, sold_boxes, stock_boxes):
+        """商品卡状态：返回 (sold_out, stock)。
+
+        「已售罄」和「剩余：N」都在卡名下方（价格位附近），只认同列、
+        名字下方 0.30 屏高内的最近一个 —— 行距 0.266，不会串到下一行。
+        `stock` 读不到数字时返回 None（未知），不要当 0 处理。
+        """
+        best = None
+        nx = (name_box.x + name_box.width / 2) / self.width
+        for box, sold in ([(b, True) for b in sold_boxes]
+                          + [(b, False) for b in stock_boxes]):
+            cx = (box.x + box.width / 2) / self.width
+            if abs(cx - nx) > 0.10:
+                continue
+            dy = ((box.y + box.height / 2)
+                  - (name_box.y + name_box.height / 2)) / self.height
+            if 0 < dy <= 0.30 and (best is None or dy < best[0]):
+                best = (dy, sold, box)
+        if best is None:
+            return None, None
+        _dy, sold, box = best
+        if sold:
+            return True, 0
+        m = re.search(r"\d+", box.name)
+        n = int(m.group()) if m else None
+        return (n == 0 if n is not None else None), n
 
     def card_quality(self, name_box, price_box):
         """读商品卡片的品质色（金 / 紫 / 蓝 / 其他）。
@@ -1464,7 +1517,9 @@ class TrainingParsersMixin:
             return []
         h, w = frame.shape[:2]
         x0, x1 = int(w * x_from), int(w * x_to)
-        roi = frame[:, x0:x1]
+        # 必须是连续内存：matchTemplate 对非连续 view 会算错
+        # （2026-12-02 实测同一窗口 -0.35 vs 0.80）。
+        roi = np.ascontiguousarray(frame[:, x0:x1])
         b = roi[:, :, 0].astype(int)
         g = roi[:, :, 1].astype(int)
         r = roi[:, :, 2].astype(int)
@@ -1473,15 +1528,55 @@ class TrainingParsersMixin:
             return []
         n, _lab, stats, cent = cv2.connectedComponentsWithStats(mask, 8)
         size = 42 * w / 1920.0                   # 按分辨率缩放
+        tpl = self._mate_template(size)
         icons = []
         for i in range(1, n):
             _x, _y, ww, hh, area = stats[i]
-            if not (size * 0.6 <= ww <= size * 1.6 and size * 0.6 <= hh <= size * 1.6):
+            if (size * 0.6 <= ww <= size * 1.6 and size * 0.6 <= hh <= size * 1.6
+                    and area >= size * size * 0.3):
+                icons.append((cent[i][0] + x0, cent[i][1]))
                 continue
-            if area < size * size * 0.3:
-                continue
-            icons.append((cent[i][0] + x0, cent[i][1]))
+            # 2026-12-02 用户实拍：金框行的外框是橙色的，和小人连成整条
+            # （实测 bbox 192x42），按尺寸会被整块丢掉。小人的位置固定在
+            # 标签右上角，所以在宽块右端做**模板匹配**确认那里真是小人 ——
+            # 只看颜色/面积会把纯金框（右端 0.13~0.26）误判成小人。
+            # 只在科目页（x_from>=0.7）启用：餐厅整屏扫描时橙色长条很多。
+            if (x0 >= w * 0.7 and ww > size * 2.8
+                    and size * 0.9 <= hh <= size * 2.6 and area > 600
+                    and tpl is not None):
+                sx = max(0, int(round(_x + ww - size * 2.5)))
+                sy = max(0, int(round(_y - size * 0.3)))
+                win = roi[sy:sy + int(size * 2), sx:sx + int(size * 2.5)].copy()
+                if win.shape[0] >= size and win.shape[1] >= size:
+                    res = cv2.matchTemplate(win, tpl, cv2.TM_CCOEFF_NORMED)
+                    # minMaxLoc 返回 (minVal, maxVal, minLoc, maxLoc)，取 maxVal
+                    _, score, _, loc = cv2.minMaxLoc(res)
+                    if score >= MATE_ICON_MATCH_MIN:
+                        icons.append((sx + loc[0] + size / 2 + x0,
+                                      sy + loc[1] + size / 2))
         return icons
+
+    _MATE_TPL = None
+
+    @classmethod
+    def _mate_template(cls, size):
+        """队友小人模板（`assets/mate_icon.png`，32x32）按分辨率缩放。
+
+        金框行的橙色外框会把小人包进去，颜色/尺寸分不开；模板能区分
+        「小人」和「纯框」（2026-12-02 实测 0.76~0.88 vs 0.13~0.26）。
+        """
+        if cls._MATE_TPL is None:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "assets", "mate_icon.png")
+            try:
+                buf = np.fromfile(path, dtype=np.uint8)
+                cls._MATE_TPL = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+            except OSError:
+                cls._MATE_TPL = None
+        if cls._MATE_TPL is None:
+            return None
+        return cv2.resize(cls._MATE_TPL, (int(size), int(size)),
+                          interpolation=cv2.INTER_AREA)
 
     def mates_on_card(self, box, icons):
         """这张卡片**左上角**挂了几个队友小头像（用户 2026-10-29 口径）。
@@ -1801,7 +1896,10 @@ class TrainingParsersMixin:
         cx = box.x + box.width / 2
         cy = box.y + box.height / 2
         old_ui_y = cy - 55 * self.height / 1080.0
-        tol_old = 20 * self.height / 1080.0
+        # 2026-12-02：20 → 30。被选中的标签（大按钮位）小人整体下移，
+        # 实测比文字中心高 56px（普通行 41px），20 只剩 1px 余量；
+        # 24 张人工标注里有 7 行因此漏检（弹跳行 y 差 17px 被挡）。
+        tol_old = 30 * self.height / 1080.0
         tol_new = 35 * self.height / 1080.0
         return any(
             ix > cx and (abs(iy - old_ui_y) < tol_old or abs(iy - cy) < tol_new)
@@ -1924,6 +2022,24 @@ class TrainingParsersMixin:
         if self.evidence.dump_frame("subject", texts, frame, idx=idx,
                                     header=f"# subject={subject}"):
             self._subject_dumps = idx + 1
+
+    def dump_candidate_frame(self, texts, tag):
+        """候选扫描发现「圈亮但无小人」时存一帧（2026-12-02）。
+
+        为什么要它：科目页存证（`dump_subject_frame`）只在**探测**时发生，
+        被跳过的科目一张图都没有 —— 第 7 周运控的金框漏检就是因此无从查证。
+        这里独立计数、不占 `_subject_dumps` 的 36 张配额；每拍最多 1 张，
+        每局上限 60 张，只在真的出现「圈亮无小人」时触发。
+        """
+        if getattr(self, "_candidate_dumps", 0) >= 60:
+            return
+        frame = self.frame
+        if frame is None or not frame.any():
+            return
+        idx = getattr(self, "_candidate_dumps", 0)
+        if self.evidence.dump_frame("candidate", texts, frame, idx=idx,
+                                    header=f"# candidate {tag}"):
+            self._candidate_dumps = idx + 1
 
     def analyze_preview(self, texts, subject=None):
         """读一帧科目预览，返回打分要用的全部字段。
