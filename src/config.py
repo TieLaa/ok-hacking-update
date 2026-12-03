@@ -17,7 +17,7 @@ install_quiet_filters()
 # 必须在 OCR 初始化前关掉。同样靠本模块的 import 时机覆盖所有启动路径。
 disable_openvino_telemetry()
 
-version = "0.2.11"
+version = "0.2.12"
 #不需要修改version, Github Action打包会自动修改
 
 gui_config = {
@@ -142,10 +142,10 @@ config = {
     'onetime_tasks': [  # 用户点击触发的任务
         ["src.tasks.TrainingTask", "TrainingTask"],
         ["src.tasks.NationalCupTask", "NationalCupTask"],
+        ["src.tasks.TrialTask", "TrialTask"],
         ["src.tasks.InputTestTask", "InputTestTask"],
         ["ok", "DiagnosisTask"],
     ],
     'trigger_tasks': [  # 后台常驻、按间隔自动触发的任务
-        ["src.tasks.QuickMatchTask", "QuickMatchTask"],
     ],
 }

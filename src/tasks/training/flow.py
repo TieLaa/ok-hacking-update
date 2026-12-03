@@ -497,6 +497,8 @@ class TrainingFlowMixin:
         self._shop_try_count = 0
         self._shop_seen = False
         self._shop_unmark_seen = set()      # 未登记商品一局只存一次样本
+        self._gacha_refresh_pending = False  # 扭蛋转运刷新：上一局刷过后是否还没重判
+        self._last_scene_names = None        # 上一科读到的场上名字（名字牌不可见时沿用）
         self._arcade_wait_since = 0.0
         self._no_change = 0
         self._sig_after_click = None
@@ -970,6 +972,16 @@ class TrainingFlowMixin:
 
         if tag is None:
             return False
+        # 选队长页（训练核心）不能走接管：页面上的「下一步」= 确认**游戏恢复的旧队长**，
+        # 2026-12-03 08:48 实跑就在这页点了「下一步」，配置的和歌初咲被静默换成了希雅·奥黛拉。
+        # 用户 2026-10-30 口径：指定队长找不到就停，不许自动改选 → 这里也停。
+        if self.exact_text(texts, ("训练核心",)) is not None:
+            self._abort_reason = (
+                "训练核心页（选队长）卡住：接管点「下一步」会确认游戏旧队长，"
+                "按「指定队长不许自动改选」口径停任务")
+            self.dump_debug(texts, f"{tag}_captain", frame)
+            self.log_error(self._abort_reason, notify=True)
+            return True
         self._day_clicks = 0                       # 先归零，接管这一下不算进新一轮
         self._day_fixes = getattr(self, "_day_fixes", 0) + 1
         self._sig_changed_at = time.time()

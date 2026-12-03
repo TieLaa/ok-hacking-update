@@ -91,6 +91,17 @@ LATE_CASH_WEEK = 5
 # 买到一张后 `handle_street` 把这一趟切正常逻辑（2026-11-17 用户口径）。
 TOP_GACHA_NAMES = ("笔记继承", "球员位置")
 
+# 转运刷新（2026-12-03 新角色天赋）：扭蛋页右上角紫色按钮，刷新后三张卡重抽。
+# 用户口径：只在「没有可买」时点；零用钱 < 120 不点（刷了也买不起，浪费一次）。
+# 占卜页不单独判断（占卜是独立事件）：按钮不可点时会白点一次，调用方的
+# `_gacha_refresh_pending` 保证下一拍直接退出，不会连续点。
+GACHA_REFRESH_TEXT = "转运刷新"
+GACHA_REFRESH_MIN_MONEY = 120
+
+# 和歌初咲天赋「观星占卜」：买卡 / 刷新后会在扭蛋页播一段占星动画，
+# 期间卡片文字还在变、转运刷新按钮点不动（2026-12-03 用户实测）。
+DIVINATION_TEXT = "观星占卜"
+
 
 def top_gacha_key(name):
     """「笔记继承 / 球员位置」→ 它的关键字；不是这两张返回 None。"""
@@ -150,6 +161,16 @@ class StreetPlace:
     def street_enabled(self):
         """配置开关「允许进步行街」开了吗？"""
         return bool(self.config.get("允许进步行街"))
+
+    def gacha_refresh_target(self, texts, money):
+        """没有可买时该不该点转运刷新；返回按钮框或 None。
+
+        2026-12-03 用户口径：零用钱 < 120 不点 —— 刷新了也买不起，浪费一次。
+        不按占卜页排除：占卜是独立事件，按钮被遮罩时由调用方 pending 兜底。
+        """
+        if money is None or money < GACHA_REFRESH_MIN_MONEY:
+            return None
+        return self.match_text(texts, GACHA_REFRESH_TEXT)
 
     # ---------- 买哪张卡（纯判断，不点击） ----------
 
@@ -277,9 +298,13 @@ class StreetPlace:
                 price = c["price"]
                 spare = (money is not None and price is not None
                          and money - price >= probe_reserve)
-                if not (c["quality"] == "彩" and (spare or not need_reserve)):
-                    c["reject"] = (f"探卡池只买笔记继承/球员位置"
-                                   f"（彩卡要留 {probe_reserve}）")
+                # 2026-12-03 用户口径：零用钱卡也开绿灯（每周白拿的长期
+                # 收益），但同样不能动 120 储备。
+                buyable = (c["quality"] == "彩"
+                           or attributes.is_money_card(c["name"]))
+                if not (buyable and (spare or not need_reserve)):
+                    c["reject"] = (f"探卡池只买笔记继承/球员位置/零用钱卡"
+                                   f"（要留 {probe_reserve}）")
                     continue
             # 品质白名单对**所有**卡生效，清空卡也不例外（用户 2026-11-04：
             # 「怎么买了一个蓝色的，不是不买吗」）。

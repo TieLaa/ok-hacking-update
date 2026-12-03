@@ -72,6 +72,9 @@ PRIORITY = {
     # 因为玩法目录页背后还能 OCR 到大厅底栏（2026-11-22 实拍）。
     "national_menu": 60,
     "national_stage_list": 60.5,
+    # 活动试炼赛地图：右下角并排「第1章 / 第2章 / 第3章」。
+    # 同样排在 lobby 前 —— 这类活动页背后也可能带大厅底栏。
+    "activity_map": 60.4,
     # 度假页要在 story_arrow 之前 —— 它也有右下角 ▼，但要点的是主按钮
     "vacation": 62,
     "captain_filter": 63,
@@ -190,6 +193,18 @@ def _is_national_stage_list(task, texts):
     if task.exact_text(texts, ("全国大赛",)) is None:
         return False
     return task.match_text(texts, ("前往挑战", "对手实力")) is not None
+
+
+def _is_activity_map(task, texts):
+    """活动试炼赛地图：右下角并排「第1章 / 第2章 / 第3章」。
+
+    2026-12-03 实拍：地图页有 `第1关`~`第6关`、星星、倒计时，
+    右下角三个章节标签是整框文字（置信度 1.00）；左上角是「第一章」
+    （汉字），不会和「第1章」混淆。三个同时命中才算，避免比赛页
+    里偶尔出现的「第1章」字样把任务停掉。
+    """
+    return all(task.exact_text(texts, (f"第{i}章",)) is not None
+               for i in (1, 2, 3))
 
 
 def _is_confirm_team(task, texts):
@@ -636,7 +651,7 @@ def _has_centered_choices(task, texts):
 
 
 def _is_boost_status(task, texts):
-    """加成状态页：底部列着「表情加成 / 倍率加成 / 属性加成 / 额外队友」等增益标签。
+    """加成状态页：底部列着「表情加成 / 倍率加成 / 属性加成」等增益标签。
 
     2026-11-14 回放：4116 帧里有 56 帧属于这一页，之前全掉进 unknown，
     被 `handle_event_choice` 兜底认领。它和事件选项页长得像（都在底部属性
@@ -647,10 +662,12 @@ def _is_boost_status(task, texts):
     （2026-11-14 实跑 20:17:11 实测：那一帧是选队长页，被认成加成状态页）。
     也不能用泛词「加成」—— 正文里到处是「器材加成-70熟练度」
     「暴击训练的加成」这类效果描述。
+    「额外队友」也不能单独当判据：训练核心开局的 tab 栏一直挂着这个词，
+    2026-12-03 08:47 实跑因此把选队长页认成这一页，连点屏幕中央 33 拍卡死。
     """
     for t in texts:
         s = t.name.strip()
-        if s in ("表情加成", "倍率加成", "额外队友", "Bonus", "Bonus:"):
+        if s in ("表情加成", "倍率加成", "Bonus", "Bonus:"):
             return True
         if s.startswith("属性加") and len(s) <= 5:
             return True
@@ -863,6 +880,7 @@ _ANCHORS = {
     "stage_list": _is_stage_list,
     "national_menu": _is_national_menu,
     "national_stage_list": _is_national_stage_list,
+    "activity_map": _is_activity_map,
     "confirm_team": _is_confirm_team,
     "equipment": _is_equipment,
     "team": _is_team,
