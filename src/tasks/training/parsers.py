@@ -211,8 +211,8 @@ class TrainingParsersMixin:
         """顶栏金币：专注条右边的独立数字（不含斜杠）。"""
         best = None
         for t in texts:
-            s = t.name.strip()
-            if not s.isdigit() or len(s) > 5:
+            s = labels.norm_digits(t.name)
+            if s is None or len(s) > 5:
                 continue
             cx = (t.x + t.width / 2) / self.width
             cy = (t.y + t.height / 2) / self.height
@@ -378,8 +378,8 @@ class TrainingParsersMixin:
         if not pool:
             return None, None
         for t in self.texts_in_region(pool, "top_bar"):
-            s = t.name.replace(" ", "")
-            if not s.isdigit() or not (5 <= len(s) <= 8):
+            s = labels.norm_digits(t.name.replace(" ", ""))
+            if s is None or not (5 <= len(s) <= 8):
                 continue
             if not (px_left - 8 <= t.x <= px_right + 8):
                 continue
@@ -511,8 +511,9 @@ class TrainingParsersMixin:
                 if s == "使用" and t.x > title.x + title.width * 0.5:
                     use = t
                     continue
-                if s.isdigit() and 1 <= len(s) <= 3 and t.x > title.x + title.width * 0.5:
-                    price = int(s)                    # 钻石价格（只有付费行才有）
+                n = labels.norm_digits(s)
+                if n and 1 <= len(n) <= 3 and t.x > title.x + title.width * 0.5:
+                    price = int(n)                    # 钻石价格（只有付费行才有）
             forbidden = any(w in name for w in labels.STAMINA_RECOVER_FORBIDDEN)
             if price is not None and use is None:
                 forbidden = True                      # 价格数字 = 付费按钮，不是「使用」
@@ -536,8 +537,9 @@ class TrainingParsersMixin:
             return None, None
         score, rating = None, None
         for t in texts:
-            s = (t.name or "").strip().replace(",", "").replace(" ", "")
-            if score is None and s.isdigit() \
+            s = labels.norm_digits(
+                (t.name or "").strip().replace(",", "").replace(" ", ""))
+            if score is None and s \
                     and labels.SQUAD_SCORE_MIN <= int(s) <= labels.SQUAD_SCORE_MAX:
                 score = int(s)
                 continue
@@ -775,8 +777,12 @@ class TrainingParsersMixin:
                 f"网格容量 {self.SHOP_MAX_ITEMS} 件，请补一张商店截图核区域")
         # 点卡读详情的顺序：**从上到下、从左到右**。原来直接按 OCR 检出顺序，
         # 鼠标东一下西一下（用户 2026-11-17 反馈）；OCR 顺序不保证空间顺序。
-        # 行距约 0.27 屏高，按 0.15 分桶不会把两行混在一起。
-        items.sort(key=lambda i: (round(i["y"] / self.height / 0.15), i["x"]))
+        # 2026-12-07 实跑：round(y/0.15h) 的桶边界（0.375h=308.6px）正压在
+        # 第一行点击点上（y=308~310），OCR 框差 1px 就把 1→2→3 列点成
+        # 3→1→2（clicks.jsonl）。改用网格行号分桶，边界落在两行正中（0.5h）。
+        rows = max(1, int(self.SHOP_ROWS))
+        items.sort(key=lambda i: (min(rows - 1, int(i["y"] / self.height * rows)),
+                                  i["x"]))
         return items
 
     def shop_card_state(self, name_box, sold_boxes, stock_boxes):
@@ -903,26 +909,40 @@ class TrainingParsersMixin:
         return total
 
     @staticmethod
+    def stamina_recover_immediate_parts(text):
+        """立刻恢复拆成 `(基础, 增强额外)` —— 溢出判断用（用户 2026-12-07 口径）。
+
+        基础句「立刻恢复60精力」全额参与判断；增强句「增强立刻额外恢复30精力」
+        只算一半（在基础值将满未满时，仍有一半的情况会买）；持续段
+        「之后每天恢复20点，持续4天」不参与。
+        """
+        s = (text or "").replace(" ", "").replace("　", "")
+        if "精力" not in s and "每天恢复" not in s:
+            return 0, 0
+        if "清空" in s or "消耗" in s:
+            return 0, 0
+        m = re.search(r"每天恢复(\d+)点.*?持续(\d+)天", s)
+        if m:
+            s = s.replace(m.group(0), "")
+        extra = sum(int(m2.group(1))
+                    for m2 in re.finditer(r"额外恢复(\d+)(?:精力|点)", s))
+        total = sum(int(m2.group(1))
+                    for m2 in re.finditer(r"恢复(\d+)(?:精力|点)", s))
+        return total - extra, extra
+
+    @staticmethod
     def stamina_recover_immediate(text):
-        """效果文本里**这次立刻**能补上的精力（用户 2026-11-08 溢出门用）。
+        """效果文本里**这次立刻**能补上的精力（总量，基础 + 增强额外）。
 
         与 `stamina_recover`（总量，持续部分折算进来）不同：溢出判断只看
-        「当前 + 立刻量 > 上限」，持续恢复是后面几天慢慢吃的，不占这次的口子。
+        立刻段，持续恢复是后面几天慢慢吃的，不占这次的口子。
         2026-11-08 实拍（第4周星期六扭蛋页，OCR 拆行）：
             立刻恢复60精力，之后每 / 天恢复20点，持续4天
         「每」和「天恢复20点」被拆成两框 —— 所以先把持续段整体摘掉再数「恢复N」，
         否则每天那 20 会被当成立刻量重复计入。
         """
-        s = (text or "").replace(" ", "").replace("　", "")
-        if "精力" not in s and "每天恢复" not in s:
-            return 0
-        if "清空" in s or "消耗" in s:
-            return 0
-        m = re.search(r"每天恢复(\d+)点.*?持续(\d+)天", s)
-        if m:
-            s = s.replace(m.group(0), "")
-        return sum(int(m2.group(1))
-                   for m2 in re.finditer(r"恢复(\d+)(?:精力|点)", s))
+        base, extra = TrainingParsersMixin.stamina_recover_immediate_parts(text)
+        return base + extra
 
     @staticmethod
     def is_stamina_full_recover(text):
@@ -972,7 +992,16 @@ class TrainingParsersMixin:
         pills = []
         for t in texts:
             s = t.name.strip()
-            if not s.isdigit() or not (1 <= int(s) <= 999):
+            # 价格药丸 = 「硬币图标 + 数字」，图标会被 OCR 读成带圈数字：
+            # 2026-12-07 实跑第三张卡读成「④80」（图标 + 80），'④80'.isdigit()
+            # 是 True 但 int() 抛 ValueError，handle_street 整拍异常。
+            # 带圈字符后面还有 2 位以上数字时按**图标**剥掉；「①0」这种后面
+            # 只有 1 位的仍按数字 1 洗（商店 2026-11-05 的实测），见 norm_digits。
+            if (len(s) >= 3 and s[0] in labels.CIRCLED_DIGITS
+                    and s[1:].isdecimal()):
+                s = s[1:]
+            s = labels.norm_digits(s)
+            if s is None or not (1 <= int(s) <= 999):
                 continue
             cx = (t.x + t.width / 2) / self.width
             cy = (t.y + t.height / 2) / self.height
@@ -1033,7 +1062,14 @@ class TrainingParsersMixin:
         此时 `price` 为 None —— 买不买由上层决定，绝不能因为读不到价格就当没卡。
         「打折」卡药丸里的原价+实付价先用 `gacha_price_pills` 聚成一份，
         否则一张卡会读出两条记录（见那里的注释）。
+
+        **只解析扭蛋页**：本帧必须带「请选择1个扭蛋 / 超级扭蛋机」标题，
+        判据和 `pages._is_street` 同一份。2026-12-06 实跑：买卡后页面在 1.6 秒
+        里从扭蛋页翻过购买结果/结算页，结算页的「全体队友投射/弹跳/防守…」
+        落在卡名行，被当成 4 张无价假卡，把上一帧的真卡覆盖掉了。
         """
+        if self.match_text(texts, labels.STREET_TITLE) is None:
+            return []
         frame = self.frame
         cards = []
         for cx, price, price_top in self.gacha_card_slots(texts):
@@ -1090,6 +1126,8 @@ class TrainingParsersMixin:
                 "clear": self.is_stamina_clear(effect),
                 "recover": self.stamina_recover(effect),
                 "recover_immediate": self.stamina_recover_immediate(effect),
+                "recover_immediate_base": self.stamina_recover_immediate_parts(effect)[0],
+                "recover_immediate_extra": self.stamina_recover_immediate_parts(effect)[1],
                 "full_recover": self.is_stamina_full_recover(effect),
                 "x": int(title.x + title.width / 2),
                 "y": int(title.y + title.height / 2),

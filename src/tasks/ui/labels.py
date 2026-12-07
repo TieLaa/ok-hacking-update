@@ -62,11 +62,14 @@ def norm_digits(s):
     为什么不用 str.isdigit() 直接转：'①0'.isdigit() 是 True 但 int('①0') 抛
     ValueError（2026-11-05 实跑，商店第二行价格『10』被读成『①0』，
     handle_shop 每拍异常 → 商店永远买不了也关不掉，任务原地停住）。
+    2026-12-07 扭蛋价格药丸又踩了一次（图标被读成『④』，见 gacha_price_pills）。
+    末行用 isdecimal 而不是 isdigit：'²'.isdigit() 也是 True，但 int('²') 同样抛，
+    能 int() 的只有 decimal 数字。
     """
     s = (s or "").strip()
     for circ, digit in CIRCLED_DIGITS.items():
         s = s.replace(circ, digit)
-    return s if s.isdigit() else None
+    return s if s.isdecimal() else None
 
 
 def norm_name(name):
@@ -217,6 +220,11 @@ ANNOUNCEMENT_TABS = ("置顶", "最新", "热门")
 ANNOUNCEMENT_CLOSE = (0.930, 0.111)   # ✕ 图标中心 (1440, 97) / 1548x871（旧值 (1470,60) 点空）
 VACATION_TEXTS = ("海边合宿", "度假", "合宿")
 CONFIRM_TEXTS = ("决定",)
+
+# 训练日主界面的「额外事件」浮层：野上泷的「额外周末！」、百目鬼的「周六加训！」。
+# 浮层比右侧入口按钮先画出来，`handlers/training.py` 用它把等待拆成两段
+# （先等事件、再从事件出现那一拍等它的按钮）。别拿它当页面判据（浮层会消失）。
+EXTRA_EVENT_TEXTS = ("额外周末", "周六加训")
 
 # 结算/赛程页标题，必须**整词**匹配。
 # 坑：「失败率 0%」里也含「失败」两个字，用子串匹配会把训练科目页当成结算页，
