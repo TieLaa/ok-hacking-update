@@ -58,6 +58,11 @@ jobs:
           cd src
           # 一次性清理：v0.1.20 首次同步把 docs/roster 掉到了仓库根
           rm -rf ../dst/roster
+          # 2026-12-09：旧监控页已从源仓库删除；cp -a 只覆盖不删旧文件
+          rm -f ../dst/src/ui/monitor_view.py \
+                ../dst/assets/ui/monitor.dark.qss \
+                ../dst/assets/ui/monitor.light.qss \
+                ../dst/assets/ui/stop.svg
           while IFS= read -r line; do
             line="$(printf '%s' "$line" | tr -d '\r')"
             [ -z "$line" ] && continue
