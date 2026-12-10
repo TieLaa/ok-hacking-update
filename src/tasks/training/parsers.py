@@ -25,8 +25,30 @@ from src.tasks.training.constants import SHOP_ITEMS, STYLE_ALIASES
 #     「刚才没有金框」）；
 #   - 真彩虹框同一套环形采样是 0.333，西瓜图标那一行是 0.100。
 # 所以两者都取 0.20 作下限，金框再加「明显高于其它行中位数」这一条。
+# 2026-12-10 二次修订后**金框不再用环带占比**（见 GOLD_BTN_X 那段），这两个常量
+# 只剩 `ring_is_border` 的默认值，实际调用方是彩框（has_crit_border 显式传 CRIT_*）。
 GOLD_RING_MIN = 0.20
 GOLD_RING_FACTOR = 2.0
+# 金框几何（2026-12-10 二次修订，用户报「防守的金框没有被识别」）。
+#
+# 旧判据按「按钮矩形外侧 ±36px 采样上下两条横边」，实测（1463x823）框边根本不在那儿：
+#   - 框边在行中心 cy-55 / cy+45，旧窗口落在按钮**内部**的白高光和发光圈上，跟着
+#     呼吸/滑入动画抖：同一行同一分钟整圈读数 0.000~0.372，`1210-145207_subject41`
+#     （14:52:07）上 0.085、整圈 0.148 没过门限 → 那一拍有金框的「防守」被判无框
+#     （同帧像素里左右竖边都在，见 `1210-145117_subject40`）。
+#   - 横边还会被邻居行骗：两行金框夹一行无框时，中间那行上下都读到金黄
+#     （`1210-121742_candidate00` 的「弹跳」上 0.74 下 0.73，其实没框）。
+#
+# 现在量**「这一行里，左右两条边是否同时亮」**：金框是闭合圆角框，每一行在框的
+# 最左和最右都该有金像素；邻居的横边只覆盖行带里十几行，得分塌到 0。
+#   - 按列覆盖率不行：圆角让金色在 12px 内横向漂移，真框和邻居泄漏都卡在 0.52；
+#   - 阳光地板的整块金黄横向跨度 0.295w（比按钮宽），用 GOLD_FRAME_W 挡掉
+#     （`1210-114615_candidate11` 的「运控」：跨度 0.295 / 得分 0.70，不挡就会误判）。
+GOLD_BTN_X = (0.69, 0.985)      # 扫描范围：整行按钮 + 两侧留量
+GOLD_FRAME_BAND = 0.02          # 只取行中心 ±0.02h：这一段必落在框内，邻居的横边够不到
+GOLD_FRAME_EDGE = 0.012         # 「左边/右边」的取样厚度
+GOLD_FRAME_MIN = 0.6            # 两边同时亮的行占比：真框 0.78~0.91，非框行 ≤0.48
+GOLD_FRAME_W = (0.15, 0.26)     # 金黄横向跨度：真框 0.21~0.22，阳光地板 0.295
 # 金框行的小人模板匹配下限（2026-12-02，48 张人工标注）：
 # 真小人 0.76~0.88，纯金框右端 0.13~0.26，0.5 是两者中线。
 MATE_ICON_MATCH_MIN = 0.5
@@ -110,10 +132,13 @@ ATTR_NUM_RE = re.compile(r"(\d{2,4})")
 ATTR_CAP_ONLY_RE = re.compile(r"^/\s*(\d{3,4})$")
 
 # 面板「训练后增量」的红色 +N：主 = 点的那个科目，副 < 主的一半（2026-11-15 实测）。
-# 排除三种误抓（2026-11-16 复查）：
+# 排除两种误抓（2026-11-16 复查）：
 #   - `C+354` 这类评级字母：OCR 常在字母和 + 之间留空格，所以先去掉空格再匹配；
-#   - `C+354/±90` 里的 `±90`（区间标记，不是增量）；
 #   - `S+30` 被读成 `303` 这种黏连，用 PANEL_GAIN_MAX 兜住。
+# 红色 `+` 压在上限上时会被读成 `±`（`414/±80` = 红 +8 + 上限末位 0）。
+# 2026-12-09 全量 116 帧复核：`±` 只出现在「当前值/上限」后面，全是红增量，
+# 不是区间标记。`panel_gains_all` 先还原成 `+` 再走「只取第一位」；
+# 纯文本兜底不还原 —— 那里没有笔画宽度估位数，`±90` 会整串读成 90。
 PANEL_GAIN_RE = re.compile(r"(?<![A-Za-z±土])\+\s*(\d{1,3})")
 PANEL_GAIN_MAX = 200        # OCR 黏连时「S+30」读成 303，超 200 直接丢弃
 PANEL_GAIN_MIN = 4          # 游戏训练增量最低 +4；+1~+3 是装饰/评级噪声（2026-12-09 人工复核）
@@ -1413,22 +1438,29 @@ class TrainingParsersMixin:
         return self.day_state()
 
     @staticmethod
-    def _fail_rate_number(text):
-        """从 OCR 文本里取失败率；超出 0~100 视为误读（2026-12-08：999%）。"""
+    def _fail_rate_number(text, max_digits=None):
+        """从 OCR 文本里取失败率；超出 0~100 视为误读（2026-12-08：999%）。
+
+        `max_digits` = 药丸数字格的位数上限（`_fail_rate_digits`）。读数比格子
+        装得下的还长就是粘连（`0` 粘上被裁掉一半的 `%` 读成 `09`），整票作废；
+        不截断 —— 截断会把真的 `100%` 截成 `1%` 去开练。
+        """
         m = re.search(r"(\d{1,3})", text or "")
         if not m:
+            return None
+        if max_digits is not None and len(m.group(1)) > max_digits:
             return None
         value = int(m.group(1))
         return value if 0 <= value <= 100 else None
 
-    def _fail_rate_ocr(self, img):
+    def _fail_rate_ocr(self, img, max_digits=None):
         """一张图 → 失败率数字；OCR 失败返回 None。"""
         try:
             texts = zoom_reread.run_ocr(self, zoom_reread.enlarge(img))
         except Exception:                                  # noqa: BLE001
             return None
         joined = "".join(t[0] for t in texts).replace(" ", "")
-        return self._fail_rate_number(joined)
+        return self._fail_rate_number(joined, max_digits)
 
     @staticmethod
     def _fail_rate_white(crop):
@@ -1447,7 +1479,7 @@ class TrainingParsersMixin:
                     return value
         return None
 
-    def fail_rate_from_banner(self, crop, text_vote=None):
+    def fail_rate_from_banner(self, crop, text_vote=None, max_digits=None):
         """药丸失败率：原彩裁图 / 白字 mask / 全帧文本三票取多数。
 
         2026-12-09 实拍：单独用白字 mask 会把 `0` 读成 `09`（
@@ -1455,11 +1487,16 @@ class TrainingParsersMixin:
         实际 0%，白字 mask 读 9；原彩裁图读 0，全帧文本也读 0）。所以不能
         只信一种预处理：原彩、白字、全帧文本各自是一票，多数一致才采用。
         没有多数时按「未处理的图 > 全帧文本 > 白字 mask」取，不做整页模糊搜索。
+
+        2026-12-09 19:00 第4周周二：防守那格三票互斥（原彩 `09` / 白字 `0` /
+        整帧只有孤立 `8`），两票打平时取了原彩的 9 → 超过 1% 上限白休一天。
+        `09` 是数字格装不下的读数（`0` 粘上被裁掉一半的 `%`），所以传
+        `max_digits` 来作废这种票，而不是让它去参与打平。
         """
         if crop is None or not getattr(crop, "size", 0):
             return text_vote
-        raw = self._fail_rate_ocr(crop)
-        white = self._fail_rate_ocr(self._fail_rate_white(crop))
+        raw = self._fail_rate_ocr(crop, max_digits)
+        white = self._fail_rate_ocr(self._fail_rate_white(crop), max_digits)
         votes = [v for v in (raw, white, text_vote) if v is not None]
         if not votes:
             return None
@@ -1469,8 +1506,8 @@ class TrainingParsersMixin:
         return raw if raw is not None else (
             text_vote if text_vote is not None else white)
 
-    def _fail_rate_digit_crop(self, texts, box, frame):
-        """用同一行「失败率」和「%」的框夹出数字缝。
+    def _fail_rate_cell(self, texts, box, frame):
+        """用同一行「失败率」和「%」的框夹出数字格 `(x1, y1, x2, y2)`。
 
         药丸里标签和数字贴得太近（实测标签右沿 1019、数字 1019~1041、
         `%` 1041~1063），固定小框要么切掉三位数的百位，要么把「率」带进来。
@@ -1491,6 +1528,11 @@ class TrainingParsersMixin:
             if "败率" in name:
                 label = t
             elif "%" in name or "％" in name:
+                # 数字和 `%` 粘成一框（`19%`）时，这个框的左沿是**数字**的位置，
+                # 不是 `%` 的位置：拿它夹出来的「数字格」只剩几像素，
+                # 会把真的两位数（19%）判成一位（2026-12-09 实拍）。
+                if re.search(r"\d", name):
+                    continue
                 if percent is None or t.x < percent.x:
                     percent = t
         if label is None or percent is None:
@@ -1503,7 +1545,18 @@ class TrainingParsersMixin:
         y2 = min(label.y + label.height, percent.y + percent.height)
         if y2 <= y1:
             return None
-        return zoom_reread.crop_px(frame, x1, y1, x2, y2, pad=0)
+        return x1, y1, x2, y2
+
+    # 失败率药丸里的一个数字约 1.4% 屏宽（1463 宽实测 22px，三位数格约 62px）。
+    FAIL_DIGIT_W = 0.014
+
+    @classmethod
+    def _fail_rate_digits(cls, cell, width):
+        """数字格宽度 → 这格最多装几位；没有格子返回 None（不做位数限制）。"""
+        if cell is None or not width:
+            return None
+        return max(1, min(3, int(round((cell[2] - cell[0])
+                                       / (width * cls.FAIL_DIGIT_W)))))
 
     def read_fail_rate(self, texts, subject=None):
         """当前选中科目的失败率（0~100），读不到返回 None。
@@ -1519,17 +1572,20 @@ class TrainingParsersMixin:
             frame = self.frame
             if box and frame is not None and getattr(frame, "any", lambda: True)():
                 text_vote = self._fail_rate_text_vote(texts)
-                gap = self._fail_rate_digit_crop(texts, box, frame)
+                h, w = frame.shape[:2]
+                cell = self._fail_rate_cell(texts, box, frame)
+                max_digits = self._fail_rate_digits(cell, w)
+                gap = None if cell is None else zoom_reread.crop_px(
+                    frame, cell[0], cell[1], cell[2], cell[3], pad=0)
                 if gap is not None:
-                    value = self.fail_rate_from_banner(gap, text_vote)
+                    value = self.fail_rate_from_banner(gap, text_vote, max_digits)
                     if value is not None:
                         return value
-                h, w = frame.shape[:2]
                 crop = zoom_reread.crop_px(
                     frame, box["x"] * w, box["y"] * h,
                     (box["x"] + box["w"]) * w, (box["y"] + box["h"]) * h,
                     pad=0)
-                value = self.fail_rate_from_banner(crop, text_vote)
+                value = self.fail_rate_from_banner(crop, text_vote, max_digits)
                 if value is not None:
                     return value
                 # 手框就是完整药丸；读不到就返回 None（调用方按「读不到 → 休息」
@@ -2127,8 +2183,9 @@ class TrainingParsersMixin:
         # 点完取一帧（F2，t≈0.15）：**面板增量、失败率都读这一帧**。
         # 2026-11-17 用户口径：0.1 秒时横幅偶尔还没画出来（实测差 0.05 秒），
         # 0.15 刚好；不再等 0.4 秒、也不再连读两拍确认（F3 取消）。
+        # 2026-12-10：徽章比横幅更慢，主 0 时由 `read_panel_gains_settled` 换帧重读。
         self.next_frame()
-        gains = self.read_panel_gains(self._ocr_region("attr_gains"), name)
+        gains = self.read_panel_gains_settled(name)
         texts = self._ocr_region()
         self.log_debug(f"场上角色名：{self.scene_names(texts)}")
         self.dump_subject_frame(name, texts)
@@ -2547,7 +2604,10 @@ class TrainingParsersMixin:
         # 再裁**原彩图**带一点左侧数值做上下文 OCR 作为第二意见。
         raw_value = None
         if color_crop is not None:
-            ys, xs = np.where(mask > 0)
+            # 几何范围只取**本行**保留下来的红字：评级字母 `B+` 也是红的，
+            # 拿整块红 mask 定范围会把位宽估大、把左边 `489/` 一起裁进来，
+            # `+8` 变成 `+80`（2026-12-09 三帧实测）。
+            ys, xs = np.where(np.isin(labels, keep))
             gx1 = max(0, int(xs.min()) - 12)
             # 右边界不加余量：上限尾数（+9 后面的 0）是白字，带进来会读成 +90。
             gx2 = min(color_crop.shape[1], int(xs.max()))
@@ -2636,7 +2696,8 @@ class TrainingParsersMixin:
         text_plus = set()
         text_gains = {}
         for t in panel_texts:
-            text = (t.name or "").replace(" ", "")
+            # `±` 是红 `+` 压在上限上被 OCR 读错（见 PANEL_GAIN_RE 上方说明）。
+            text = (t.name or "").replace(" ", "").replace("±", "+")
             # 面板增量一定跟在「当前值/上限」的斜杠后面（`399/+8`）；
             # 没有斜杠的 `+2` 是评级/等级/装饰，不能当增量。
             if "/" not in text and "／" not in text:
@@ -2679,13 +2740,14 @@ class TrainingParsersMixin:
             # crop 本身已经限制在本行，不再做第二次「离行中心 0.030h」过滤。
             half = 0.06
             y1, y2 = yc - half, yc + half
-            # 右边界 = 数值框右缘 + 一点余量：左列 `+45` 大号字要 0.06；
-            # 右列紧挨着失败率药丸，只能 0.02，否则 `37%` 的 0 会粘成 +90
-            # （2026-12-09 实拍体能 +9 读成 +90）。
+            # 右边界 = 数值框右缘 + 一点余量。实测（2026-12-10，1463×823）：
+            # 体能两字增量 `+14` 在右缘 +0.037w 结束，失败率药丸的数字从 +0.06w
+            # 才开始，留 0.045 两边都不碰。旧的 0.02 会把 `+14` 裁成 `+1`
+            # （mask 读 1 < PANEL_GAIN_MIN → 主报 0），0.06 又会把 `37%` 的
+            # 0 粘成 +90（2026-12-09 实拍）。其余右列（防守 +12/+30、意识 +19）
+            # 用 0.06。
             right_col = value_box["x"] > 0.4
-            # 失败率药丸只压在体能这一行；体能留 0.02 防 +90，其余右列
-            # 两字增量（防守 +12/+30、意识 +19）要 0.06 才不会被裁掉。
-            margin = 0.02 if (right_col and name == "体能") else 0.06
+            margin = 0.045 if (right_col and name == "体能") else 0.06
             x2 = min(0.80, value_box["x"] + value_box["w"] + margin)
             crop = frame[int(y1 * h):int(y2 * h), int(x1 * w):int(x2 * w)]
             if crop.size == 0:
@@ -2711,6 +2773,24 @@ class TrainingParsersMixin:
                 value = text_gains.get(name, 0)
             out[name] = value if value >= PANEL_GAIN_MIN else 0
         return out
+
+    def read_panel_gains_settled(self, subject, tries=3):
+        """读预览增量；主增量读成 0 就换帧重读（预览徽章比横幅画得慢）。
+
+        2026-12-10 三拍实拍：点完 0.15 秒，副行红字 `+12` 已经在，主行金 `⇈+14`
+        还没出现（11:00 体能、12:20 意识、12:25 防守都这样）；整页还在滑入时
+        两行都没有。被选中的科目必然有主增量（游戏最低 +4），所以主 0 只可能是
+        没渲染完 —— 这不是该信的读数，换帧重读到出现为止。
+        """
+        gains = None
+        for attempt in range(tries):
+            if attempt:
+                self.next_frame()
+            gains = self.read_panel_gains(self._ocr_region("attr_gains"),
+                                          subject)
+            if gains is None or gains[0]:
+                break
+        return gains
 
     def read_panel_gains(self, texts, subject):
         """读六维面板上的「训练后增量」（`+N`），返回 `(主, 副)`。
@@ -3092,22 +3172,13 @@ class TrainingParsersMixin:
         用户 2026-10-27 口径：金框/彩框都指科目按钮外面那一圈，不是器材卡；
         而且**框是常驻的，不需要选中也会亮**，所以按科目名找它自己那一行。
 
-        **必须用「相对亮度」判，不能只看绝对值**：海边度假那套界面里所有科目
-        按钮本身就是橙黄色（等级强制 MAX），固定阈值会把 6 行全判成有金框。
-        做法：把 6 个科目按钮的环带都量一遍，看目标行是否明显亮于其余行（中位数）。
+        颜色判据挡的是「按钮本身就是橙黄」的度假页（G>=200 / hue>=18，见
+        GOLD_PIX_* 注释）。
 
-        门限 0.20（2026-10-27 第六局实跑 + 用户当场复核）：普通科目页里被点开的
-        那一行本来就比其它行更橙（选中高亮 + 科目图标本身），实测 0.075~0.114，
-        旧门限 0.10 把整批高亮都当成了金框（21 次选科目报了 13 次，用户指出
-        「刚才没有金框」）。真彩虹框同一套环形采样是 0.333，0.20 能把
-        「选中高亮」和「真外圈」分开；倍数条件同步抬到 2.0。
-
-        2026-11-02 修订（用户：「刚才最后一次的训练，最后一个意识有金框，没识别到」）：
-        上面那条「2 倍基线」的相对判据**在度假页会误杀真金框** ——
-        那一局「意识」占比 0.274 已过绝对门限，却因为基线被橙黄按钮抬到 0.229
-        （需要 ≥0.458）被判成无框。改成**按颜色分开**：
-        金色像素额外要求 G>=200（橙黄按钮体 G≈171，真金框 G≈221+）、
-        色相下限 18。详见 GOLD_PIX_HUE_MIN / GOLD_PIX_G_MIN 的注释。
+        2026-12-10 二次修订（用户报「防守的金框没有被识别」）：判据改成
+        「这一行里左右两条边是否同时亮」，几何与证据见 `GOLD_BTN_X` 那段注释。
+        上下横边的读数会抖（同一行 0.000~0.372，跟着呼吸动画变）也会被邻居行骗，
+        「左右两边同时亮」的按行统计不会。
         """
         frame = self.frame
         if frame is None:
@@ -3119,6 +3190,7 @@ class TrainingParsersMixin:
         if len(subjects) < 2:
             return False
         h, w = frame.shape[:2]
+        decide = self.match_text(texts, labels.BUTTONS["decide"])
 
         target = None
         if subject:
@@ -3131,42 +3203,45 @@ class TrainingParsersMixin:
                 return False
         if target is None:
             # 没有指定科目（离线工具）才退回「决定按钮所在行」
-            decide = self.match_text(texts, labels.BUTTONS["decide"])
             sel_cy = ((decide.y + decide.height / 2) if decide is not None
                       else self.height / 2)
             target = min(subjects,
                          key=lambda t: abs((t.y + t.height / 2) - sel_cy))
 
-        x1, x2 = int(w * 0.752), int(w * 0.968)
-        t_ring = max(6, int(h * 0.012))
-
-        def ring_gold_ratio(cy):
-            y1 = max(0, int(cy - h * 0.055))
-            y2 = min(h, int(cy + h * 0.055))
-            roi = frame[y1:y2, x1:x2]
+        def row_frame(cy):
+            """这一行「左右两边是否同时亮」占比 + 金黄横向跨度（见 GOLD_BTN_X 注释）。"""
+            xa, xb = int(w * GOLD_BTN_X[0]), int(w * GOLD_BTN_X[1])
+            # 选中行的「决定」就在同一行右侧（金色底板/文字），扣掉它再找左右两边。
+            if decide is not None and abs(
+                    decide.y + decide.height / 2 - cy) < h * 0.03:
+                xb = min(xb, int(decide.x) - 6)
+            y1 = max(0, int(cy - h * GOLD_FRAME_BAND))
+            y2 = min(h, int(cy + h * GOLD_FRAME_BAND))
+            roi = frame[y1:y2, xa:xb]
             if roi.size == 0:
-                return 0.0
+                return 0.0, 0.0
             hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
             hue, sat, val = cv2.split(hsv)
-            blue, green, _red = cv2.split(roi)
+            _blue, green, _red = cv2.split(roi)
             # 颜色判据见 GOLD_PIX_HUE_MIN / GOLD_PIX_G_MIN 的注释：
             # 橙黄按钮体 G≈171，真金框 G≈221+，用 G 通道把两者分开。
             gold = ((sat > 110) & (val > 150)
                     & (hue >= GOLD_PIX_HUE_MIN) & (hue <= 42)
                     & (green >= GOLD_PIX_G_MIN))
-            ring = np.zeros(roi.shape[:2], dtype=bool)
-            ring[:t_ring, :] = True
-            ring[-t_ring:, :] = True
-            ring[:, :t_ring] = True
-            ring[:, -t_ring:] = True
-            return float((gold & ring).sum()) / max(int(ring.sum()), 1)
+            cols = np.where(gold.any(axis=0))[0]
+            if len(cols) == 0:
+                return 0.0, 0.0
+            edge = max(2, int(w * GOLD_FRAME_EDGE))
+            left = gold[:, cols[0]:cols[0] + edge].any(axis=1)
+            right = gold[:, max(0, cols[-1] - edge + 1):cols[-1] + 1].any(axis=1)
+            return float((left & right).mean()), float(cols[-1] - cols[0]) / w
 
         rows = [target] + [s for s in subjects if s is not target]
-        ratios = [ring_gold_ratio(s.y + s.height / 2) for s in rows]
-        ratio = ratios[0]
-        rest = sorted(ratios[1:])
-        baseline = rest[len(rest) // 2] if rest else 0.0
-        # 过绝对门限的行数（用来识别「整页都这个色」的情况）。
+        vals = [row_frame(s.y + s.height / 2) for s in rows]
+        hits = [score >= GOLD_FRAME_MIN
+                and GOLD_FRAME_W[0] <= extent <= GOLD_FRAME_W[1]
+                for score, extent in vals]
+        # 过门限的行数（用来识别「整页都这个色」的情况）。
         # 2026-11-12：**彩框行不算金框证据** —— 彩虹边缘本身含一段橙黄，
         # 一屏「1 个彩框 + 2 个金框」正好凑够 6//2 = 3 行，会被 page_wide
         # 判成「整页偏色」，结果所有金框全灭（用户报：第 4 周星期三、星期四
@@ -3175,24 +3250,23 @@ class TrainingParsersMixin:
             i for i, s in enumerate(rows)
             if self.has_crit_border(texts, subject=s.name.strip(), quiet=True)
         }
-        over = [v for i, v in enumerate(ratios)
-                if v > GOLD_RING_MIN and i not in crit_idx]
-        # 2026-11-02 改判据：主判据改成**绝对门限 + 颜色**（见 GOLD_PIX_* 注释）。
-        # 「2 倍基线」这条相对判据降级成**兜底**：只有当整页大多数科目行都同时
-        # 过了绝对门限时，才认为这是「界面本身就这样」（例如度假页橙黄按钮），
-        # 而不是真金框。
-        # 为什么不能继续拿基线当主判据：① 度假页把基线抬到 0.229 → 误杀真金框
-        # （本次事故）；② 金框是**逐科目独立**的，物理上可能两行同时有金框，
-        # 那时中位数也跟着升高，又会误杀。两条都指向「别拿基线比大小」。
+        over = [i for i, hit in enumerate(hits) if hit and i not in crit_idx]
+        # 2026-11-02 改判据：主判据改成**绝对门限 + 颜色**（见 GOLD_PIX_* 注释），
+        # 「整页大多数行都过门限」只用来挡「界面本身就这样」（例如度假页橙黄按钮）。
+        # 金框是**逐科目独立**的，物理上可能两行同时有金框，所以不比基线下限。
         page_wide = len(over) >= max(GOLD_PAGE_WIDE_MIN, len(subjects) // 2)
-        # 2026-10-29：金框在度假页也漏识别，占比与基线一直打出来（校准用）
+        # 2026-10-29：金框在度假页也漏识别，得分一直打出来（校准用）
         # 2026-11-01：`quiet=True` 原来是个**失效开关** —— 训练日选科目的候选扫描
         # （training.py:has_gold_border(..., quiet=True)）传了 True，函数体却从没读过它，
         # 于是 6 个科目×每拍的校准日志照刷。现在真的静音。
         if not quiet:
-            self.log_debug(f"科目金框：{target.name.strip()} 占比 {ratio:.3f}，"
-                           f"其它行中位数 {baseline:.3f}，过门限 {len(over)}/{len(subjects)}")
-        if ratio <= GOLD_RING_MIN:
+            score, extent = vals[0]
+            self.log_debug(f"科目金框：{target.name.strip()} 两边都亮 {score:.2f}"
+                           f"／跨度 {extent:.3f}"
+                           f"（门限 {GOLD_FRAME_MIN}，跨度 "
+                           f"{GOLD_FRAME_W[0]}~{GOLD_FRAME_W[1]}），"
+                           f"过门限 {len(over)}/{len(subjects)}")
+        if not hits[0]:
             return False
         if page_wide:
             # 整页都过门限：不是「某一科目的金框」，是界面整体偏色
@@ -3478,6 +3552,23 @@ class TrainingParsersMixin:
         self.log_debug(f"技能卡{idx + 1} 暖色 {ratio:.2f} G均值 {mean_g:.0f}")
         return 3 if mean_g < 185 else 2
 
+    # 选项文字里括号包的附加信息（「(消耗10零用钱)」/「（消耗20精力）」）。
+    # 价格/消耗写在括号里，不算选项正文 —— 判数字之前先剥掉。
+    _OPTION_PAREN_RE = re.compile(r"[（(【\[][^）)】\]]*[）)】\]]")
+
+    @classmethod
+    def _option_body(cls, name):
+        """去掉选项名里括号包的那一段，数字判据只看剩下的正文。
+
+        2026-12-10 实跑（`logs/1210-134513_接手/debug/1210-134754_noresp3s`）：
+        角色事件二选一「让我接着玩吧(消耗10零用钱) / 再也不玩了」，带数字的那条
+        被 `[0-9%]` 整条排掉，只剩 1 项 → 两条判据都认不出选项 →
+        `handle_dialog_continue` 一直点右上「跳过」，兜底点屏幕中间正好压中
+        **第二个**选项（用户看到的就是这个）。
+        剥括号后 455 帧存证里只有这一页的 2 帧结论变化，没有别的页面受影响。
+        """
+        return cls._OPTION_PAREN_RE.sub("", name)
+
     def choice_candidates(self, texts):
         """屏幕中部的竖向选项候选（事件 / 对话三选一），按 y 从下到上排序。
 
@@ -3493,7 +3584,7 @@ class TrainingParsersMixin:
             s = t.name.strip()
             if s in ui or s in labels.WEEKEND_PLACES or self.is_decor(s):
                 continue
-            if re.search(r"[0-9%]", s):
+            if re.search(r"[0-9%]", self._option_body(s)):
                 continue
             cx = (t.x + t.width / 2) / self.width
             cy = (t.y + t.height / 2) / self.height
@@ -3508,6 +3599,12 @@ class TrainingParsersMixin:
             if re.search(r"[，。？！、；：]", s):
                 continue
             if re.search(r"(高校|公学|中学|大学|学校)$", s):
+                continue
+            # 选项名是中文短名词；纯拉丁字母是背景招牌。
+            # 2026-12-10 实拍 `1210-125208_接手/unknown/1210-125338_unknown_s96`：
+            # 杯子上的 TEA / SODA 和真选项「答应她们 / 拒绝她们」各成一组，
+            # 平票时 max() 取了靠上那组 → 居中校验差 0.069 超限 → 整页没人认领。
+            if not any("\u4e00" <= ch <= "\u9fff" for ch in s):
                 continue
             # 选项是普通字号；「备战 / 东部大赛」这种大标题/大按钮不算。
             if t.height > self.height * 0.08:
@@ -3562,7 +3659,7 @@ class TrainingParsersMixin:
             s = t.name.strip()
             if s in ui or s in labels.WEEKEND_PLACES or self.is_decor(s):
                 continue
-            if re.search(r"[0-9%]", s) or not (2 <= len(s) <= 30):
+            if re.search(r"[0-9%]", self._option_body(s)) or not (2 <= len(s) <= 30):
                 continue
             # 学校名「北空之丘女子高校」是主界面的标题，永远不是选项
             # （choice_candidates 早就有这条，这里补上）。

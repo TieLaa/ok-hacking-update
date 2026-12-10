@@ -71,9 +71,11 @@ SHOP_MIN_DAYS_LEFT = {"milk": 3, "textbook": 2, "equipment_boost": 2}
 # 地点名（地图上的按钮文字 / 状态里的键）
 PLACE = "商店"
 
-# 关店的兜底坐标（右上角 X）。实测帧里 OCR 的 X 框中心偏下约 8% 框高，
-# 所以先走文字框、按坐标兜底时用 y=0.11。
-EXIT_COORDS = (0.94, 0.11)
+# 关店的兜底坐标（右上角 X）。X 中心在三档分辨率的实测帧里都是 (0.929, 0.162)：
+# 1463x823 框 (1344,120,26,27)、1920x1080 (1749,143,72,67)、1548x871 (1412,115,54,51)。
+# 旧值 (0.94, 0.11) 是 y=0.11 的错位值（2026-12-10 用户反馈「点高了」）：
+# 823 高时点 (1375,90)，真 X 在 (1357,133)，高了 43px。
+EXIT_COORDS = (0.929, 0.162)
 
 
 class ShopPlace:
@@ -331,7 +333,7 @@ class ShopPlace:
         0 器材指导教程 / 器材指导书（同档，数值再分先后）
         1 器材手册
         2 教科书
-        3 属性（再按 `attr_sub`：需求属性 → 专属饮料 → 奇妙秘籍 → 其他
+        3 属性（再按 `attr_sub`：优先属性 → 专属饮料 → 奇妙秘籍 → 其他
           → 全属性 → 随机效果，2026-12-09）
         名字认不出时退回类别档：教科书 2、其余器材 1、属性 3。
         所有流派共用同一条顺序，商店里不按流派筛选。
@@ -442,7 +444,7 @@ class ShopPlace:
         return this_week + full_weeks * SHOP_TRAINING_WEEKDAYS
 
     def pick_shop_item(self, items, money, policy, stamina=None, stamina_max=None,
-                       required=None, attrs=None, caps=None,
+                       priority=None, attrs=None, caps=None,
                        soft_cap=1300, gap_limit=100):
         """选哪件商品？返回 (商品, 原因) 或 (None, 原因)。
 
@@ -608,7 +610,7 @@ class ShopPlace:
         #       → 0 元 → 同品质档位（教程/指导书→手册→教科书→属性）
         #       → 属性子档 → 数值 → 价格 → 屏幕靠上
         ranked = []
-        required = set(required or ())
+        priority = set(priority or ())
         attrs = attrs or {}
         caps = caps or {}
         for i in affordable:
@@ -620,7 +622,7 @@ class ShopPlace:
             group = self.SHOP_GROUP.get(cat, 2)
             quality = (0 if group != 2
                        else self.SHOP_QUALITY_RANK.get(i.get("quality"), 9))
-            # 2026-11-13：属性类内部 需求属性 > 专属饮料 > 奇妙秘籍 > 其他；
+            # 2026-11-13：属性类内部 优先属性 > 专属饮料 > 奇妙秘籍 > 其他；
             # 2026-12-09 用户口径：全属性排到其他专项之后、随机效果之前。
             # 缺口不足 `gap_limit` 的不买，过 `soft_cap` 的数值减半。
             # 2026-11-14：**随机效果商品降到最后**（偶然饮料 = 随机一个属性+N，
@@ -634,7 +636,7 @@ class ShopPlace:
                     attr_sub = 5
                 elif target == "ALL":
                     attr_sub = 4
-                elif target in required:
+                elif target in priority:
                     attr_sub = 0
                 elif target == "PREFERRED" or "专属" in i["name"]:
                     attr_sub = 1

@@ -22,12 +22,14 @@
                                                （2026-11-07 实机触发 1 次，固定选第一个）
     handle_construction                        工地施工页「进行施工」，天赋「建设达人」
                                                （百目鬼剑；2026-11-13 实机触发 6 次）
+    handle_trpg_dice                           跑团丢骰子：投掷页「投掷」→ 结果页「确定」
+                                               （羽濑川湊 / 近江奏；2026-12-10 实机触发）
 
 钓鱼/做饭事件的**第二页转盘**（「转一转」）不在本模块：它是通用 UI 机制，
 非天赋事件（如「球队经理的小帮助」）也触发同样的转盘，2026-11-05 起
 归 `handlers/wheel.py: handle_spin_wheel`。
 
-**还没触发过**的天赋（潜水/跑团/异世界碎片/演唱会/汉堡券/占卜/
+**还没触发过**的天赋（潜水/异世界碎片/演唱会/汉堡券/占卜/
 龙宫寺集团）已在 `docs/RULES.md` 里占位：没有实机截图，写不了判据；触发后
 按「实现一个新天赋事件」的步骤补——
 
@@ -40,6 +42,7 @@
 
 import time
 
+from src.tasks.training import pages
 from src.tasks.ui import labels
 
 # 做饭页同一页重复存证的间隔（秒）：点卡 → 点确定要 2~3 拍，别把一页刷成十几张图。
@@ -241,6 +244,13 @@ class TalentHandlers:
     # 三张卡的价格左→右递增，实测两局都是 0 / 10 / 20（2026-10-30、2026-11-12）。
     # 只在 OCR 读不到价格时兜底；读到了就用真值。
     GROUND_PRICES = (0, 10, 20)
+    # 头一拍只观察、不点：这一页卡片是滑入的，第一拍点下去不生效
+    # （2026-12-10 实跑三局，第一拍点卡 + 「确定」都白点，页面多出「请选择一个选项」）。
+    # 和炒股页 `STOCK_SETTLE_TICKS` 同一套机制：靠跳过一整拍躲动画，不叠加 sleep。
+    # 卡片滑入是纵向位移：连续两拍目标框 y/高度差 ≤ 4px 才算停稳。
+    # 2026-12-10 14:51 实跑：只「跳过一拍」时第二拍仍在动画里，点卡 + 确定都白点，
+    # 第三拍才成功；用位置稳定判断代替拍数，动画几拍就等几拍。
+    GROUND_ANCHOR_TOL_PX = 4
 
     def handle_fishing_ground(self, texts):
         """钓鱼场三选一：挑**买得起的最贵**那张，再点「确定」。
@@ -308,10 +318,22 @@ class TalentHandlers:
             # 点卡片中部而不是标题：标题贴着卡片上沿，点在边缘可能选不中
             y = int(target.y + target.height / 2 + self.height * 0.12)
             price = readings.get(pick_i)
+            anchor = (label, int(target.y), int(target.height))
         else:
             label = "最右卡（卡名没认出）"
             price = None
             x, y = int(self.width * 0.81), int(self.height * 0.45)
+            anchor = (label, y, 0)
+
+        # 头一拍只记位置、不点：卡片还在滑入时点下去不生效，紧接着「确定」也白点。
+        # 位置与上一拍一致（容差 GROUND_ANCHOR_TOL_PX）才认为动画结束，可以点。
+        prev = getattr(self, "_ground_anchor", None)
+        self._ground_anchor = anchor
+        if (prev is None or prev[0] != anchor[0]
+                or abs(prev[1] - anchor[1]) > self.GROUND_ANCHOR_TOL_PX
+                or abs(prev[2] - anchor[2]) > self.GROUND_ANCHOR_TOL_PX):
+            self.log_debug(f"钓鱼场：卡片还在滑入（y={anchor[1]}）→ 等它停")
+            return True
 
         self.click(x, y, after_sleep=0.45)
         self.log_info(f"钓鱼场：零用钱 {money}｜选「{label}」"
@@ -322,6 +344,29 @@ class TalentHandlers:
             self.click(int(self.width * 0.5), int(self.height * 0.885),
                        after_sleep=0.9)
         self.log_info("钓鱼场：确定")
+        return True
+
+    FISHING_RESULT_MARKS = labels.FISHING_RESULT_MARKS
+    # 实拍「点击屏幕继续」框 (601,652,258,48) @1463x823 → 中心 (0.5w, 0.82h)。
+    # 只在提示文字 OCR 漏读、但页面已被独有文案确认时用。
+    FISHING_RESULT_HINT_POINT = (0.500, 0.821)
+
+    def handle_fishing_result(self, texts):
+        """钓鱼结算页（成功/大成功 + 小鱼也是鱼/满载而归）：点提示推进。
+
+        2026-12-10 14:30 实跑（logs/1210-142841_第2局_佐久间雨乃/debug/
+        1210-143030_tap_no_advance_miss）：这一页原来只凭「点击屏幕继续」
+        归成 popup，交给通用兜底；跨局计数误判时一拍没点就停任务。
+        现在按钓鱼独有文案认领（`pages._is_fishing_result` 同源），
+        提示文字漏读时也按实测坐标点一下，不再依赖那行字是否被 OCR 读到。
+        """
+        if self.match_text(texts, self.FISHING_RESULT_MARKS) is None:
+            return False
+        if self.match_text(texts, labels.TAP_TO_CONTINUE_HINTS) is not None:
+            return self.tap_hint_advance(texts)
+        x, y = self.FISHING_RESULT_HINT_POINT
+        self.click(int(self.width * x), int(self.height * y), after_sleep=0.5)
+        self.log_warning("钓鱼结算：没认出「点击屏幕继续」→ 按实测坐标点提示位置")
         return True
 
     # 「钓鱼啦！」那一页的转盘：见 handlers/wheel.py: handle_spin_wheel（通用机制）。
@@ -845,3 +890,41 @@ class TalentHandlers:
         return True
 
     # ==================== 占卜结束 ====================
+
+    # ==================== 跑团丢骰子（天赋「跑团」：羽濑川湊 / 近江奏） ====================
+
+    def handle_trpg_dice(self, texts):
+        """天赋「跑团」的丢骰子事件：投掷页点「投掷」，结果页点「确定」。
+
+        2026-12-10 实跑（第 1 周，咖啡厅背景，1463x823，`logs/1210-132629_接手`）：
+        这个事件是**两页**，两页都有「目标点数」，靠按钮区分：
+        - 第一页「目标点数」+ 目标值 + 骰子 + 底部黄色大按钮「投掷」→ 点投掷；
+        - 第二页（结果页）大字「成功 / 失败」+「目标点数」+ 目标值 + 掷出的点数
+          + 一句台词（「虽然有些困难，但还是成功了！」）+ 底部「确定」→ 点确定。
+        目标值和掷出的点数每局都不同，这里**只认文字和按钮，不看数字**。
+        第一页以前没人认领：未知页兜底按字数点了背景招牌 `COFFEE`（6 字 >
+        「目标点数」4 字）51 下，看门狗 3/3 停任务
+        （`logs/1210-131454_接手/debug/1210-131637_clicks50`）。结果页则被
+        handle_event_choice 当成事件选项 —— 它点的是标题「目标点数」本身，
+        154 拍没推进（`logs/1210-132629_接手/debug/1210-133003_clicks50`）。
+        OCR 漏读按钮文字时退到底部黄色大按钮（和结算页同一处判据）。
+        """
+        if self.match_text(texts, labels.TRPG_TITLE) is None:
+            return False
+        roll = self.exact_text(texts, (labels.TRPG_ROLL,))
+        if roll is not None:
+            self.click_box(roll, after_sleep=0.8)
+            self.log_info("跑团丢骰子：点「投掷」")
+            return True
+        confirm = self.exact_text(texts, labels.BUTTONS["confirm"])
+        if confirm is not None:
+            self.click_box(confirm, after_sleep=0.6)
+            self.log_info("跑团丢骰子：结果页点「确定」")
+            return True
+        box = pages.bottom_advance_button(self)
+        if box is None:
+            return False
+        bx, by, bw, bh = box
+        self.click(int(bx + bw / 2), int(by + bh / 2), after_sleep=0.8)
+        self.log_info("跑团丢骰子：没读出按钮文字 → 点底部黄色大按钮")
+        return True

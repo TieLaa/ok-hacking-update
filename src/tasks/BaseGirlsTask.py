@@ -274,7 +274,16 @@ class BaseGirlsTask(AttemptSupport, BaseTask):
                    "跳过比赛", "训练核心", "选择队友", "选择笔记", "选择器材",
                    "确认编队",
                    "涨跌幅", "股票走势", "收益排名",
-                   "请选择一个题材", "WARD文档", "收集到的idea", "交稿")
+                   "请选择一个题材", "WARD文档", "收集到的idea", "交稿",
+                   # 跑团丢骰子（天赋「跑团」，羽濑川湊 / 近江奏）的投掷页：
+                   # 盖在大厅上、没有返回入口，回大厅必然失败，但
+                   # `handle_trpg_dice` 本来就能处理（2026-12-10 实跑：
+                   # 停在这一页时 GUI 开跑直接 `recover_failed` → 整轮起不来）。
+                   "目标点数",
+                   # 「答应她们 / 拒绝她们」是**另一个**角色事件的台词二选一，
+                   # 同样没有返回入口（2026-12-10 12:52 停在它上面 recover_failed），
+                   # 由通用的 handle_event_choice 处理。
+                   "答应她们")
 
     def is_startable(self, texts=None):
         """当前界面能不能直接开始跑任务（大厅 or 已知流程页）。
@@ -540,6 +549,10 @@ class BaseGirlsTask(AttemptSupport, BaseTask):
         self.ui_note("识别", f"{tag}：重读仍失败，二次存证，任务停止", "停止")
         raise TaskDisabledException(f"{tag}: 重读后仍找不到")
 
+    # 「点击屏幕继续」同一提示最多点几拍：3 拍还在 = 不是点击被吞，是真卡住。
+    # 靠多拍盖识别问题没有意义（用户 2026-12-10 口径）。
+    TAP_STUCK_TICKS = 3
+
     def click_continue_hint(self, hint, tag="点击屏幕继续", after_sleep=0.4):
         """点「点击屏幕继续」文字本身。
 
@@ -551,26 +564,38 @@ class BaseGirlsTask(AttemptSupport, BaseTask):
         return True
 
     def tap_hint_advance(self, texts):
-        """点「点击屏幕继续」提示；同一页前两拍都点，第三拍才走兜底。
+        """点「点击屏幕继续 / 点击任意区域继续」提示：最多点 `TAP_STUCK_TICKS` 拍。
 
         2026-12-08 实拍（目标达成）：这个游戏的点击偶尔会被吞，
-        第一拍没推进就放弃会直接停任务；多给一次机会。
+        第一拍没推进就放弃会直接停任务；3 拍是「吞点 vs 真卡死」的保险，
+        3 拍还不动就是识别/页面真有问题，再多点也没用（用户 2026-12-10 口径）。
+        计数只看**提示词本身**：整页文字集每拍都在变（顶栏数字/粒子），
+        旧写法每拍重置，2 拍上限形同虚设（2026-12-09 好感度升级弹层）。
+        key 还要带上页面分类和**拍号**：不同弹层会共用同一句提示词，
+        而且页面分类可能相同（2026-12-10 实跑：01:01 和 01:05 两个「新目标」
+        弹层都归 popup，前一个已点过两下，后一个一次没点就被判死）。
+        只有**相邻拍**才算同一个弹层，中间隔了别的画面就重新计。
+        `_tap_step` 跨局必须由 `reset_run_state` 清零：步号每局从 0 重数，
+        上一局的 1000+ 带进来会算出负差、把本局第一拍当成第 3 拍。
         """
-        hint = self.match_text(texts, labels.TAP_TO_CONTINUE)
+        hint = self.match_text(texts, labels.TAP_TO_CONTINUE_HINTS)
         if hint is None:
             return False
-        sig = frozenset(t.name.strip() for t in texts)
-        if getattr(self, "_tap_sig", None) == sig:
+        step = getattr(self, "_steps", 0)
+        key = (hint.name.strip(), getattr(self, "_page_id", None))
+        if (getattr(self, "_tap_sig", None) == key
+                and step - getattr(self, "_tap_step", -99) <= 1):
             self._tap_count = getattr(self, "_tap_count", 1) + 1
         else:
-            self._tap_sig, self._tap_count = sig, 1
-        if self._tap_count <= 2:
-            self.click_continue_hint(hint)
+            self._tap_sig, self._tap_count = key, 1
+        self._tap_step = step
+        if self._tap_count <= self.TAP_STUCK_TICKS:
+            self.click_continue_hint(hint, tag=hint.name.strip())
             return True
         self._tap_count = 0
         self.blind_fallback(
             texts, "tap_no_advance",
-            finder=lambda t: self.match_text(t, labels.TAP_TO_CONTINUE) is None)
+            finder=lambda t: self.match_text(t, labels.TAP_TO_CONTINUE_HINTS) is None)
         return True
 
     def dump_unmark(self, texts, tag, cards=None, picked=None, note=""):

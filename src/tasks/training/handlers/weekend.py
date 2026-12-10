@@ -14,6 +14,7 @@ from src.tasks.ui import labels
 from src.tasks.training import attributes, params, roster
 from src.tasks.training.constants import SHOP_SEASON_WEEKS
 from src.tasks.training.places import activities
+from src.tasks.training.places import shop
 from src.tasks.training.places import street
 
 
@@ -258,7 +259,7 @@ class WeekendHandlers:
         pick, reason = self.pick_shop_item(
             items, money, policy, stamina=bar.get("stamina"),
             stamina_max=bar.get("stamina_max"),
-            required=attributes.required_attrs(info.get("position")),
+            priority=attributes.priority_attrs(info.get("position")),
             attrs=dict(self.info.get("attrs") or {}),
             caps=getattr(self, "_attr_caps", None) or {},
             soft_cap=int(params.attributes.soft_cap),
@@ -411,19 +412,47 @@ class WeekendHandlers:
         self.close_shop(texts)
 
     def close_shop(self, texts=None):
-        """点右上角 X 关商店。"""
+        """点右上角 X 关商店。
+
+        X 偶尔会漏读（2026-12-10 实跑：同页前几拍都读到 X，关店那一拍没读到 → 走了
+        兜底），所以兜底坐标必须按**实测 X 中心**放（`shop.EXIT_COORDS`）。
+        只认整词 X/×：`match_text` 是子串匹配，会把 OCR 拼出的「X1」和售罄卡上的
+        大 X 也当成关闭按钮。
+        """
         texts = texts or self._ocr_region()
-        target = self.match_text(self.texts_in_region(texts, "top_right"), "X")
+        target = next((t for t in self.texts_in_region(texts, "top_right")
+                       if (t.name or "").strip().upper() in ("X", "×")), None)
         if target is not None:
-            # 2026-10-29 用户反馈「X 点得有点歪」：实测帧（docs/shots/2026-10-26-shop.png）
-            # 里 OCR 的 X 框是 (1748,133,80,81)、中心 (1788,173)，但 X 字形的视觉中心
-            # 在 y≈180（框中心偏下约 8% 框高）。所以往下压 10% 框高再点。
-            cx = target.x + target.width / 2
-            cy = target.y + target.height / 2 + target.height * 0.10
-            self.click(int(cx), int(cy), after_sleep=0.8)
+            x, y = self._x_click_point(target)
+            self.click(x, y, after_sleep=0.8)
         else:
-            self.click(int(self.width * 0.94), int(self.height * 0.11), after_sleep=0.8)
+            x, y = shop.EXIT_COORDS
+            self.log_warning(f"商店：没读到右上角 X → 按实测坐标 ({x}, {y}) 关店")
+            self.click(int(self.width * x), int(self.height * y), after_sleep=0.8)
         self.log_info("商店：关闭")
+
+    def _x_click_point(self, target):
+        """X 框 → 点击点：框内**暗色墨迹的质心**，算不出来退回框中心。
+
+        OCR 框的左右留白不对称（2026-12-10 实拍框 (1344,120,26,27)：X 墨迹
+        x 1347..1369，框中心 1357、叉号中心 1359；1920 截图框中心偏左 8px），
+        点框中心会略微偏左，点墨迹质心才是叉号正中。
+        """
+        x0, y0 = int(target.x), int(target.y)
+        x1, y1 = x0 + int(target.width), y0 + int(target.height)
+        center = (int((x0 + x1) / 2), int((y0 + y1) / 2))
+        frame = getattr(self, "frame", None)
+        if frame is None:
+            return center
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(frame.shape[1], x1), min(frame.shape[0], y1)
+        roi = frame[y0:y1, x0:x1]
+        if roi.size == 0:
+            return center
+        ys, xs = (roi.max(axis=2) < 120).nonzero()
+        if len(xs) < 20:                 # 暗像素太少 = 没读到字形，不采信
+            return center
+        return int(x0 + xs.mean()), int(y0 + ys.mean())
 
     @staticmethod
     def _gacha_prices_ready(cards):
@@ -640,7 +669,7 @@ class WeekendHandlers:
         info = roster.lookup(self.configured_captain())
         best, detail, _all = self.gacha_candidates(
             cards, stamina, stamina_max, money,
-            required=attributes.required_attrs(info.get("position")),
+            priority=attributes.priority_attrs(info.get("position")),
             attrs=dict(self.info.get("attrs") or {}),
             caps=getattr(self, "_attr_caps", None) or {},
             gap_limit=int(params.attributes.gap_limit),
@@ -727,7 +756,7 @@ class WeekendHandlers:
         info = roster.lookup(self.configured_captain())
         pick, reason = self.pick_arcade_card(
             cards, money,
-            required=attributes.required_attrs(info.get("position")),
+            priority=attributes.priority_attrs(info.get("position")),
             attrs=dict(self.info.get("attrs") or {}),
             caps=getattr(self, "_attr_caps", None) or {},
             gap_limit=int(params.attributes.gap_limit))

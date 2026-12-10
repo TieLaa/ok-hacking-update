@@ -41,11 +41,16 @@ PAGE_HANDLERS = {
     "izumi_question": "handle_izumi_question",
     "divination": "handle_divination",
     "stock_pick": "handle_stock_pick",
+    "fishing_result": "handle_fishing_result",
     "construction": "handle_construction",
     "event_choice": "handle_event_choice",
     "prepare": "handle_prepare",
     "lobby": "handle_lobby",
     "training_entry": "handle_training_entry",
+    # 训练日主界面（含百目鬼「周六加训」：训练在上一格、主按钮是出行）：
+    # 分类器认得出这一页，路由要直接交给 handle_training_day。
+    # 漏登记时退回全量遍历，handle_event_choice 排在前面会抢走（2026-12-10 实跑）。
+    "training_hub": "handle_training_day",
     "captain": "handle_captain",
     "team": "handle_team",
     "equipment": "handle_equipment",

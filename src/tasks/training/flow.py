@@ -8,7 +8,7 @@ import time
 
 from ok.task.exceptions import TaskDisabledException
 
-from src.tasks.training import params, prep, results
+from src.tasks.training import pages, params, prep, results
 from src.tasks.training.handlers.match import new_match_flags
 from src.tasks.training.queue import CaptainQueue
 from src.tasks.training.strategy import styles
@@ -36,7 +36,7 @@ ARCADE_WAIT_MARKS = ("出行", "公园", "步行街", "游戏厅", "失败率", 
                      "训练", "商店", "获得奖励", labels.TAP_TO_CONTINUE, "跳过", "下一步",
                      "战术板", "赛程")
 
-# 卡住接管时优先点的「推进型」按钮（按顺序试），点不到才回退点屏幕中央。
+# 卡住接管时优先点的「推进型」按钮（按顺序试），点不到才回退点**页面上第一个按钮**。
 #
 # 为什么不能只点中央（2026-11-08 实跑，logs/debug/1108-231656_noresp3s）：
 # 炒股选股页是「选卡 → 确定」两段式，屏幕中央正好是中间那张卡 —— 三次接管全
@@ -108,10 +108,6 @@ def _stall_limits():
 
 
 class TrainingFlowMixin:
-
-    # 无队长时是否拦开局（2026-10-31 用户口径：默认拦，2026-11-18 起不暴露成配置）。
-    # 回归桩（FakeTask / DryRunTask）把它设成 False，否则空队长会触发「只跑已有局」闸门。
-    NO_CAPTAIN_GUARD = True
 
     # 未知页面连续多少拍没推进才停任务。2026-12-08 用户口径：3 拍太灵敏，
     # 「购买了扭蛋」这类 2~3 秒自动消失的过场会被误判成卡死。
@@ -549,6 +545,12 @@ class TrainingFlowMixin:
         # 「同一个 handler 连续命中」计数（STALL_LIMITS 用），换局必须清
         self._loop_handler = None
         self._loop_count = 0
+        # 「点击屏幕继续」的重试计数：**每局必须清**。步号每局从 0 重数，
+        # 上一局的 `_tap_step`（1000+）带进本局会算出负差、被当成「相邻拍」
+        # → 本局第一拍就判成第 3 拍，直接停任务（2026-12-10 14:30 钓鱼结算页实跑）。
+        self._tap_sig = None
+        self._tap_count = 0
+        self._tap_step = -99
         # 旁路页面分类的缓存：换局重新记录「页面变化」，不要把上一局最后一页带进来
         self._page_id = None
         self._page_conflict = ()
@@ -669,11 +671,14 @@ class TrainingFlowMixin:
 
         用户 2026-11-11 口径：不指定队长 = 接手一局没打完的训练；
         勾了「刷到目标分」就应该接到这个人身上继续练到分停。
-        日历认出名字后（`handlers/training.handle_training_plan` 或
-        `daycycle.resolve_style_by_calendar_name`）调这里：
+        两个认识名字的地方都调这里：
+
+        - 日历：`handlers/training.handle_training_plan` /
+          `daycycle.resolve_style_by_calendar_name`；
+        - 选队长页：`handlers/entry.handle_captain`（游戏恢复的上次队长）。
 
         - 只在**接管模式**（配置里没有队长）生效 —— 用户自己指定过队长时
-          日历根本不会识别（`style_known` 已定），这里也不抢；
+          这里不抢（`handle_captain` 走自己的筛选流程）；
         - 只在**勾了刷到目标分**时写配置 —— 没勾就跑完当前这局结束，
           没必要把「不指定队长」变成「指定队长」（下次还想接手）；
         - 写完立刻 `init_captain_queue()`：`captain_queue_spec()` 现在能派生
@@ -690,7 +695,7 @@ class TrainingFlowMixin:
         self.config["队长下拉选择"] = name
         self.init_captain_queue()
         target = int(self.config.get("目标分") or 0)
-        self.log_info(f"接手局：日历认出队长「{name}」→ 已写入指定队长，"
+        self.log_info(f"接手局：认出队长「{name}」→ 已写入指定队长，"
                       f"随后练到 {target} 分（未填则一直练）", notify=True)
         return True
 
@@ -934,8 +939,8 @@ class TrainingFlowMixin:
     #   判据②「单日最大点击数」=50：同一天累计点击超过 50 下还没换天 → 立刻接管。
     #        **日期一更新就归零**（`day_counter_step`），正常的一天碰不到。
     #
-    # 「接管」= 存证 logs/debug/ + 清掉当天拦路标记 + 点屏幕中央继续推进，**不**停任务；
-    # 同一天接管 3 次还推不动才停（防无限空点）。
+    # 「接管」= 存证 logs/debug/ + 清掉当天拦路标记 + 点**页面上第一个按钮**继续推进，
+    # **不**停任务；同一天接管 3 次还推不动才停（防无限空点）。
     # 声明表 `handlers/__init__.py: DAY_BUDGET_EXEMPT`（比赛快进 / 注册球员 / 赛前准备）
     # 两条都不算 —— 那些页合法连跑几百拍、也不换天。
 
@@ -1004,7 +1009,7 @@ class TrainingFlowMixin:
           ① 界面指纹超过 `点击无响应判定(秒)` 没变化，且这段时间里点过（点了没反应）；
           ② 同一天累计点击超过 `单日最大点击数`，日期还没更新。
 
-        接管三件事：存证 → 清掉当天拦路标记 → 点屏幕中央继续；同一天 3 次才停。
+        接管三件事：存证 → 清掉当天拦路标记 → 点页面上第一个按钮继续；同一天 3 次才停。
         """
         if self._stuck_exempt():
             return False
@@ -1042,7 +1047,7 @@ class TrainingFlowMixin:
         self._sig_changed_at = time.time()
         self.dump_debug(texts, tag, frame)
         self.log_warning(
-            f"{why} → 立刻接管：已存证（本局 debug/），清掉当天拦路标记后点屏幕中央继续"
+            f"{why} → 立刻接管：已存证（本局 debug/），清掉当天拦路标记后点第一个按钮继续"
             f"（第 {self._day_fixes}/3 次接管）", notify=True)
         info = getattr(self, "info", None)
         if isinstance(info, dict):
@@ -1054,11 +1059,11 @@ class TrainingFlowMixin:
             return True                            # 下一拍 run() 看到 _abort_reason 就退出
         self._clear_day_home_brakes()
         if not self._stuck_advance(texts):
-            self.click(int(self.width * 0.5), int(self.height * 0.5), after_sleep=0.3)
+            self._stuck_first_button(texts)
         return True
 
     def _stuck_advance(self, texts):
-        """卡住接管时先点「推进型」按钮；点不到返回 False（回退点屏幕中央）。
+        """卡住接管时先点「推进型」按钮；点不到返回 False（交给 `_stuck_first_button`）。
 
         只点这三类，**永远不点「确定」**：
           1. `下一步` / `决定`（`labels.BUTTONS`，全等匹配）；
@@ -1082,6 +1087,43 @@ class TrainingFlowMixin:
                 self.click_box(target, after_sleep=0.35)
                 self.log_warning(f"卡住接管：点「{text}」过场提示推进（不再点中央）")
                 return True
+        return False
+
+    def _stuck_first_button(self, texts):
+        """兜底点击：点页面上**第一个**按钮（最上面那个），**绝不点屏幕正中**。
+
+        2026-12-10 用户口径：「看门狗不允许点屏幕中间，把默认位置改到第一个按钮
+        的位置，这个看门狗误点发生好多次了」——屏幕正中在二选一页正好压中
+        **第二个**选项（「让我接着玩吧 / 再也不玩了」那次就是这么选错的），
+        在选卡页则是中间那张卡（2026-11-08 炒股页三次接管全点在卡上）。
+
+        顺序：
+          1. 竖排选项组里最上面那个（`choice_candidates`，和「先选第一个」同源）；
+          2. 底部居中的黄色推进按钮（结算页那种「下一步」）；
+          3. 黄色按钮里最靠上的一个；
+        都没有就**不点**：下一拍重读，同一天 3 次接管会停任务 —— 盲点正中只会
+        再制造一次误选。
+        """
+        opts = self.choice_candidates(texts)
+        if opts:
+            pick = min(opts, key=lambda t: t.y)
+            self.click_box(pick, after_sleep=0.3)
+            self.log_warning(
+                f"卡住接管：点第一个选项「{pick.name.strip()}」（不再点中央）")
+            return True
+        box = pages.bottom_advance_button(self)
+        if box is not None:
+            bx, by, bw, bh = box
+            self.click(int(bx + bw / 2), int(by + bh / 2), after_sleep=0.3)
+            self.log_warning("卡住接管：点底部黄色按钮（不再点中央）")
+            return True
+        buttons = sorted(self._yellow_buttons(), key=lambda b: b[1])
+        if buttons:
+            bx, by, bw, bh = buttons[0]
+            self.click(int(bx + bw / 2), int(by + bh / 2), after_sleep=0.3)
+            self.log_warning("卡住接管：点页面上第一个黄色按钮（不再点中央）")
+            return True
+        self.log_warning("卡住接管：本页没有按钮/选项可点 → 不点（不再点中央）")
         return False
 
 
@@ -1264,27 +1306,6 @@ class TrainingFlowMixin:
                 f"{handler.__name__} 连续 {self._loop_count} 拍命中同一页"
                 "却推不动（已存证（本局 debug/））")
             self.log_error(self._abort_reason, notify=True)
-        return True
-
-    @property
-    def no_captain_mode(self):
-        """无队长模式：这次 run 没有「指定队长」（队列参数也算）。
-
-        用户 2026-10-31 口径：取消勾选队长 = 不接开局，只跑已经手动开好的局。
-        2026-11-18：不再暴露成配置，**默认永远拦**（内部常量 `NO_CAPTAIN_GUARD`）；
-        回归桩把它设成 False，这样测试仍然按旧的「自动选第一个」流程跑。
-        """
-        if not self.NO_CAPTAIN_GUARD:
-            return False
-        return not self.configured_captain()
-
-    def stop_for_no_captain(self, stage):
-        """无队长模式下遇到开局页面：不动作，直接让 run() 停下。"""
-        self._abort_reason = f"无队长模式：不接开局（遇到「{stage}」）"
-        self.log_warning(
-            f"无队长模式：只跑已有局，当前在「{stage}」→ 停止任务。"
-            "勾选队长后才会自动开局（启程/选人/笔记/器材）。",
-            notify=True)
         return True
 
     def _ui_event(self, handler, texts=None, detail=None, event=None):

@@ -65,6 +65,10 @@ HANDLERS = (
     # 佐久间雨乃的天赋「钓鱼」：钓鱼场是三选一、带「确定」，
     # 必须排在通用「确定/下一步」类 handler 之前（旧版落到 unknown 兜底，连点 3 次卡死）。
     TalentHandlers.handle_fishing_ground,
+    # 同一事件的结算页「成功/大成功 + 小鱼也是鱼/满载而归」：
+    # 必须有自己的业务归口，只靠 handle_popup 的通用提示兜底时，
+    # 计数一旦误判就会一拍不点直接停任务（2026-12-10 14:30 实跑）。
+    TalentHandlers.handle_fishing_result,
     # 转盘（钓鱼啦！/ 开始做饭！/ 经理的小帮助……通用 UI 机制，handlers/wheel.py）：
     # 用户 2026-11-03 口径：转盘内容随机、不影响决策；「转一转」按钮的位置和文案
     # 在所有转盘页都是通用的（两页实测按钮框都是 715,781,111,47）。
@@ -99,6 +103,11 @@ HANDLERS = (
     # 天赋「占卜」（卧云真昼）：选牌页「占卜时间」+ 6 张背面牌，结果页「占卜时间 / 中吉 / 确定」。
     # 选牌页没有「确定」，旧版落到 unknown 点屏幕中央 → 接管 3 次停任务（2026-11-13 16:45 实跑）。
     TalentHandlers.handle_divination,
+    # 跑团丢骰子（天赋「跑团」，羽濑川湊 / 近江奏，2026-12-10 实跑）：
+    # 投掷页「目标点数 / 投掷」→ 结果页「目标点数 / 确定」。
+    # 必须排在 handle_event_choice 之前：结果页会被它当成事件选项，
+    # 点的是标题「目标点数」，连点 154 拍都没推进（logs/1210-132629_接手）。
+    TalentHandlers.handle_trpg_dice,
     # 「选择憋气难度」页（2026-11-04 实跑）：标题 + 底部「确定」，没有别的判据。
     # 必须排在通用「确定/下一步」类 handler 之前，否则会被 popup 的「关闭/取消」抢走。
     TrainingHandlers.handle_breath_difficulty,
@@ -216,6 +225,8 @@ LEAVE_RESETS = {
     "handle_training_result": {"_result_click_at": 0.0},
     # 炒股页的「第几拍」：离开就清零，下次进这页重新等一拍（躲淡入）
     "handle_stock_pick": {"_stock_ticks": 0},
+    # 钓鱼场三选一的「上一拍卡片位置」：离开就清零，下次进这页重新等动画停
+    "handle_fishing_ground": {"_ground_anchor": None},
     # 「专注恢复」页喝饮料的点击锁：离开这页就清（下次进来重新计），
     # `_stamina_ticks` 是「这页连续占了多少拍」的兜底计数（见 STAMINA_PAGE_MAX_TICKS）
     "handle_stamina_recover": {"_stamina_use_at": 0.0, "_stamina_ticks": 0},
