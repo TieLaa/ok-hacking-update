@@ -21,7 +21,7 @@ from ok.core.events import communicate
 from ok.ui.qt.widget.CustomTab import CustomTab
 from ok.util.file import get_relative_path
 
-from src.tasks.training import prep
+from src.tasks.training import prep, results
 from src.tasks.training.strategy import styles
 
 logger = Logger.get_logger(__name__)
@@ -88,7 +88,7 @@ class MonitorActions:
         pass
 
     def set_score_stop(self, enabled):
-        """「刷到目标分」勾选框：开着就反复练到目标分（复用多角色队列的提前终止）。"""
+        """「刷到目标分」勾选框：开着就同一队长反复练到目标分。"""
         pass
 
     def set_score_target(self, target):
@@ -130,48 +130,48 @@ def _render(template: str, data: dict) -> tuple[str, bool]:
 
 
 DEFAULT_LAYOUT = {
-    "version": 5,
+    "version": 7,
     "sections": [
         {"type": "captain", "height": 54,
          "label": "指定队长",
          "hint": "取消勾选 = 不接开局，只跑已有局",
          "show_auto_training": True,
          "start_text": "开始", "pause_text": "暂停"},
-        {"type": "cards", "height": 160, "items": [
-            {"id": "prep", "title": "准备页模式",
-             "options": ["自动选择", "半自动", "预配置"]},
-            {"id": "today", "title": "今日计划", "rows": [
-                ["比赛倒计时", "{match_countdown}"],
-                ["周末去处", "{weekend_plan}"],
-                ["野餐阈值", "缺口 ≥ {picnic_threshold}"],
-            ]},
-            {"id": "race", "controls": [
-                {"type": "switch", "label": "自动存图", "action": "auto_save",
-                 "tooltip": "训练倍率破纪录（>500% 且超过上一次纪录）时，"
-                            "自动把当时的画面存到 newrecord/，并追加一条纪录。"
-                            "关闭后只记数字、不存截图。默认开。"},
-                {"type": "button", "label": "全国大赛", "action": "national_cup",
-                 "text": "开始",
-                 "tooltip": "自动进全国大赛连续挑战：能跳过就跳过，跳不了进比赛快进，"
-                            "挑战券用完自动停。"},
-                {"type": "button", "label": "试炼赛", "action": "trial",
-                 "text": "开始",
-                 "tooltip": "活动试炼赛连刷：先手动进一关再点开始，满星回到活动地图页自动停；"
-                            "已经在地图页时点开始会立即停止（不替你选关）。"},
-            ]},
-        ]},
-        {"type": "hero", "height": 204,
-         "kicker": "当前进度",
-         "title": "第 {week} 周 {day}",
-         "fallback": "等待开始",
-         "stats": [
-             {"label": "精力", "value": "{stamina}", "suffix": "/{stamina_max}",
-              "bar": True, "bar_key": "stamina_pct", "bar_width": 150},
-             {"label": "零用钱", "value": "{coin}"},
-             {"label": "流派", "value": "{style}"},
-             {"label": "已运行", "value": "{uptime}"},
+        # 左右分栏（2026-12-12 用户口径）：左列放准备页/赛事按钮 + 当前进度，
+        # 右列整列放最近训练，D 的上下边自然跟左列对齐。
+        {"type": "split", "ratio": [2, 1],
+         "left": [
+             {"type": "cards", "height": 160, "items": [
+                 {"id": "prep", "title": "准备页模式",
+                  "options": ["自动选择", "半自动", "预配置"]},
+                 {"id": "race", "title": "增强功能", "controls": [
+                     {"type": "switch", "label": "自动存图", "action": "auto_save",
+                      "tooltip": "训练倍率破纪录（>500% 且超过上一次纪录）时，"
+                                 "自动把当时的画面存到 newrecord/，并追加一条纪录。"
+                                 "关闭后只记数字、不存截图。默认开。"},
+                     {"type": "button", "label": "全国大赛", "action": "national_cup",
+                      "text": "开始",
+                      "tooltip": "自动进全国大赛连续挑战：能跳过就跳过，跳不了进比赛快进，"
+                                 "挑战券用完自动停。"},
+                     {"type": "button", "label": "试炼赛", "action": "trial",
+                      "text": "开始",
+                      "tooltip": "活动试炼赛连刷：先手动进一关再点开始，满星回到活动地图页自动停；"
+                                 "已经在地图页时点开始会立即停止（不替你选关）。"},
+                 ]},
+             ]},
+             {"type": "hero", "height": 184,
+              "kicker": "当前进度",
+              "title": "第 {week} 周 {day}",
+              "fallback": "等待开始",
+              "left_min_width": 240, "right_width": 232},
+         ],
+         "right": [
+             {"type": "cards", "items": [
+                 {"id": "recent", "title": "最近训练", "max_rows": 20,
+                  "name_width": 96, "score_width": 66, "time_width": 80},
+             ]},
          ]},
-        {"type": "timeline", "title": "最近事件", "max_rows": 8,
+        {"type": "timeline", "title": "最近事件", "max_rows": 9,
          "time_width": 62, "event_width": 80},
     ],
 }
@@ -331,10 +331,26 @@ class MonitorTab(CustomTab):
                  游戏名/分辨率、执行器启动/暂停，页内再放一张卡完全重复
                  （2026-12-08 用户口径）。
         v4 → v5：时间线标题「最近动作」改名「最近事件」（比赛信息不再写入）。
+        v5 → v6：「今日计划」卡换成「最近训练」（最近几局的最终结果，最新在上）。
+        v6 → v7：改成左右分栏 —— 左列放准备页/赛事按钮 + 当前进度，
+                 右列整列放最近训练；hero 高度 204 → 184（四行排版）。
         其它 section 和手工加的卡片项保留；用户对默认卡片自身的改动会被覆盖。
         """
         if not isinstance(data, dict):
             return data, False
+
+        def _default_items():
+            items = []
+            for s in DEFAULT_LAYOUT["sections"]:
+                if s.get("type") == "cards":
+                    items.extend(s.get("items") or [])
+                elif s.get("type") == "split":
+                    for key in ("left", "right"):
+                        for sub in s.get(key) or []:
+                            if sub.get("type") == "cards":
+                                items.extend(sub.get("items") or [])
+            return items
+
         try:
             version = int(data.get("version", 1))
         except (TypeError, ValueError):
@@ -359,11 +375,10 @@ class MonitorTab(CustomTab):
                 sections.insert(idx + 1, hero)
             data["sections"] = sections
         if version < 3 and cards is not None:
-            default = next(s for s in DEFAULT_LAYOUT["sections"]
-                           if s.get("type") == "cards")
-            replaced = {item["id"] for item in default["items"]} | {"shop", "risk"}
+            default_items = _default_items()
+            replaced = {item["id"] for item in default_items} | {"shop", "risk"}
             extra = [i for i in cards.get("items") or [] if i.get("id") not in replaced]
-            cards["items"] = copy.deepcopy(default["items"]) + extra
+            cards["items"] = copy.deepcopy(default_items) + extra
         captain = next((s for s in sections if s.get("type") == "captain"), None)
         if version < 3 and captain is not None:
             captain.pop("show_quick_match", None)
@@ -378,6 +393,46 @@ class MonitorTab(CustomTab):
             for s in data.get("sections") or []:
                 if s.get("type") == "timeline" and s.get("title") == "最近动作":
                     s["title"] = "最近事件"
+        if version < 6 and cards is not None:
+            recent_card = next(i for i in _default_items() if i.get("id") == "recent")
+            items = [copy.deepcopy(recent_card) if i.get("id") == "today" else i
+                     for i in cards.get("items") or []]
+            if not any(i.get("id") == "recent" for i in items):
+                items.insert(1 if items else 0, copy.deepcopy(recent_card))
+            cards["items"] = items
+        if version < 7:
+            recent_card = next(i for i in _default_items() if i.get("id") == "recent")
+            top_cards = next((s for s in data.get("sections") or []
+                              if s.get("type") == "cards"), None)
+            if top_cards is not None:
+                hero = next((s for s in data.get("sections") or []
+                             if s.get("type") == "hero"), None)
+                items = top_cards.get("items") or []
+                right_items = [i for i in items if i.get("id") == "recent"]
+                left_items = [i for i in items if i.get("id") != "recent"]
+                if not right_items:
+                    right_items = [copy.deepcopy(recent_card)]
+                split = {
+                    "type": "split",
+                    "ratio": [2, 1],
+                    "left": [{"type": "cards",
+                              "height": int(top_cards.get("height") or 160),
+                              "items": left_items}],
+                    "right": [{"type": "cards", "items": right_items}],
+                }
+                if hero is not None:
+                    hero["height"] = min(int(hero.get("height") or 184), 184)
+                    hero.pop("stats", None)
+                    split["left"].append(hero)
+                new_sections = []
+                for s in data.get("sections") or []:
+                    if s is top_cards:
+                        new_sections.append(split)
+                    elif s is hero:
+                        continue
+                    else:
+                        new_sections.append(s)
+                data["sections"] = new_sections
         data["version"] = DEFAULT_LAYOUT["version"]
         return data, True
 
@@ -541,7 +596,7 @@ class MonitorTab(CustomTab):
             "auto_save": bool(config.get("自动存图")),
             # 第二栏的「刷到目标分 / 目标分」是**配置项**（2026-11-09 用户口径：
             # 落盘、启动装载），不再借 `task._score_stop_on` 这个内存开关。
-            # 队列参数由 `TrainingFlowMixin.captain_queue_spec()` 从这三个键派生。
+            # 刷分目标由 `TrainingFlowMixin.target_score()` 从这两个键读。
             "score_stop": bool(config.get("刷到目标分")),
             "score_target": str(config.get("目标分") or ""),
             "stamina_allowed": bool(config.get("自动恢复专注")),
@@ -551,10 +606,20 @@ class MonitorTab(CustomTab):
             "stuck": info.get("stuck") or (
                 f"3 秒无响应 / 日 {config.get('单日最大点击数', MISSING)} 次 · 未触发"),
             "timeline": info.get("timeline") or [],
+            "recent": self._recent_results(),
             "device_title": "篮球少女：飞跃巅峰",
             "device_meta": self._device_meta(),
         }
         return data
+
+    @staticmethod
+    def _recent_results() -> list:
+        """最近几局训练结果（跨 run）：读 `logs/reports/training_results_*.json`。"""
+        try:
+            return results.recent(20)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"读取最近训练结果失败: {e}")
+            return []
 
     @staticmethod
     def _style_from_config(config: dict) -> str:
@@ -646,11 +711,7 @@ class MonitorTab(CustomTab):
 
         **换队长时「刷到目标分」的勾选和目标分保留**（用户 2026-11-08 口径）：
         它们现在是配置键（`刷到目标分` / `目标分`），换队长只改 `指定队长`，
-        队列由 `captain_queue_spec()` 下次 run 重新派生 —— 不需要再手工重建参数。
-
-        **CLI / MCP 注入的队列参数要清**（用户 2026-11-07 口径）：
-        「每次指定新队长，旧的安排就清掉，不管单个指定还是传参进来的队列」
-        —— 界面改队长 = 作废这次注入的 `_launch_queue`（配置派生值不受影响）。
+        下一次 run 按新配置读 —— 不需要再手工重建任何参数。
 
         改队长会把该队长的流派写进「指定流派」并立即生效；之后用户想换流派
         就在流派下拉里显式改。取消勾选（name 为空）时流派改回「未指定」，
@@ -670,9 +731,6 @@ class MonitorTab(CustomTab):
                 logger.info("监控页：取消指定队长 → 清空变量")
         if remember and (task.config.get("队长下拉选择") or "") != remember:
             task.config["队长下拉选择"] = remember
-        if getattr(task, "_launch_queue", None):
-            task._launch_queue = None
-            logger.info("监控页：界面指定队长 → 本次注入的多角色队列参数已作废")
         if not value:
             # 取消勾选队长 = 无队长模式（接手一局没打完的训练）。
             # 用户 2026-11-11 口径：「刷到目标分」**保留** —— 勾了就是
@@ -806,11 +864,10 @@ class MonitorTab(CustomTab):
     # ---------- 目标分停 / 专注药（用户 2026-11-05；2026-11-09 改落盘设置） ----------
     #
     # 「刷到目标分」「目标分」都是**配置键**（落盘、启动装载，2026-11-09 用户
-    # 口径）。任务下一次 `run()` 的 `init_captain_queue()` 用
-    # `captain_queue_spec()` 从这两个键 + `指定队长` 派生队列；界面不再往
-    # `task._queue_spec` 之类内存字段里挂参数（那个通道只留给 CLI/MCP 注入）。
+    # 口径）。任务下一次 `run()` 的 `run_rounds()` 直接从这两个键 + `指定队长`
+    # 读；界面不再往任务内存字段里挂参数。
     # 达标判定和提前终止由 `handlers/match.handle_training_score`（训练评分页）
-    # 和 `flow.advance_queue_after_round`（注册球员页）做。
+    # 和 `flow.continue_after_round`（局末）做。
     # - 「允许吃专注药」= `自动恢复专注`。钻石购买在 `handlers/stamina.py`
     #   是结构性禁止（钻石行没有「使用」按钮 → `forbidden`）。
 
@@ -820,13 +877,13 @@ class MonitorTab(CustomTab):
         **先勾后填也允许**：目标分可以之后填 —— 输入框一填数字
         （editingFinished）就写 `目标分`（set_score_target）。
 
-        - 勾上：有队长 → 下次开局按 `"队长:目标分"` 建队列；
+        - 勾上：有队长 → 下次开局就按这个队长刷分；
           没队长（接手模式）→ 允许先勾，训练计划页认出队长后由
           `flow.adopt_calendar_captain` 写回队长再生效。
         - 取消勾选：`刷到目标分=False`，一局结束判定时读到就停
           （本局跑完，不再开新局）。
 
-        **本局已开始才勾**：界面只提示「下次【开始】生效」，不偷偷补建队列
+        **本局已开始才勾**：界面只提示「下次【开始】生效」，不偷偷改本局状态
         （用户 2026-11-11 口径：开始/停止的语义不动，界面只做监控和提示）。
         """
         task = self._task()
@@ -857,10 +914,10 @@ class MonitorTab(CustomTab):
         if target and int(task.config.get("目标分") or 0) != target:
             task.config["目标分"] = target
         task.config["刷到目标分"] = True
-        # 本局已开始且没有队列（开局前没勾）→ 只能下次开始生效；
-        # 不在这里补建（那是开始/停止的语义，界面不碰）。
+        # 本局已开始且开局前没勾（没有刷分目标）→ 只能下次开始生效；
+        # 不在这里改本局状态（那是开始/停止的语义，界面不碰）。
         running_without_queue = (getattr(task, "running", False)
-                                 and not getattr(task, "_queue", None))
+                                 and not getattr(task, "_run_target", None))
         if running_without_queue:
             logger.info("监控页：刷到目标分 → 开（本局已开始，下次 run 生效）")
             self._notify("已开启「刷到目标分」：本局已开始，刷分从下次【开始】生效")
@@ -1080,8 +1137,7 @@ class MonitorTab(CustomTab):
 
         所以这里只 `disable()` + 清暂停标志（下一次【开始】不会卡在挂起态）：
         - 执行器、截图会话、试炼赛**都不碰**（执行器归第一栏）；
-        - 配置和「本次注入的队列参数」**不清**（任务卡的 Stop 也不清）。
-          想让注入的队列作废，改一次队长即可（`set_captain` 会清 `_launch_queue`）。
+        - 配置**不清**（任务卡的 Stop 也不清）。
         """
         task = self._task()
         if task is None:

@@ -1,11 +1,12 @@
 """每局训练结果的记录与汇总（2026-11-21）。
 
 - 数据源：`handlers/match.handle_training_score` 读到的评分/评级；
-- 单队长模式也要记（不再依赖 `CaptainQueue`）；
+- 单队长模式也记；
 - 停止时写 `logs/reports/training_results_<run>.json/.txt`，GUI 额外弹汇总；
 - MCP 只写文件，不弹模态（会卡住 runner）。
 """
 
+import glob
 import json
 import os
 import time
@@ -24,9 +25,6 @@ def _captain(task):
 
 
 def _target(task):
-    queue = getattr(task, "_queue", None)
-    if queue is not None:
-        return queue.target
     try:
         return int(task.config.get("目标分") or 0) or None
     except (AttributeError, TypeError, ValueError):
@@ -102,6 +100,28 @@ def summary_text(task):
     if not lines:
         return "本次运行没有完成任何一局"
     return "本次运行训练结果：\n" + "\n".join(lines)
+
+
+def recent(limit=3, folder=None):
+    """最近几局的最终结果（跨 run，最新在前）：读 `logs/reports/training_results_*.json`。"""
+    folder = folder or os.path.join(PROJECT_ROOT, "logs", "reports")
+    try:
+        paths = sorted(glob.glob(os.path.join(folder, "training_results_*.json")),
+                       key=os.path.getmtime, reverse=True)
+    except OSError:
+        return []
+    rows = []
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        rows.extend(item for item in data.get("results") or [] if item.get("at"))
+        if len(rows) >= limit:
+            break
+    rows.sort(key=lambda item: item.get("at") or "", reverse=True)
+    return rows[:limit]
 
 
 def write(task, folder=None):
