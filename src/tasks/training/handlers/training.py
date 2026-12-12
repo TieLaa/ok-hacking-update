@@ -618,7 +618,7 @@ class TrainingHandlers:
             # 投射 3 队友 + 2 器材 = 5.0，却被排除，最后选了一个 3.0 的科目）。
             # 2026-12-10：进页第一拍主行金 ⇈ 徽章还没出现（实拍投射 主0+副19），
             # 和探测一样换成「主 0 就换帧重读」。
-            base = self.read_panel_gains_settled(current)
+            base = self.read_panel_gains_settled(current, texts=texts)
             if base is not None and (base[0] + base[1]) > 0:
                 results[current]["base_main"], results[current]["base_sub"] = base
                 self.dump_panel_crop(current)
