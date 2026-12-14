@@ -18,8 +18,12 @@
 
     0. **「笔记继承 / 球员位置」的彩色版本永远第一**（用户 2026-11-15 口径）：
        压过零用钱卡和品质分。所有流派的出行日都先进步行街找它们
-       （`places/map.py: gacha_probe`），探卡池时只买这两张；
-       买到一张后这一趟转正常购买逻辑继续买（用户 2026-11-17 口径）；
+       （`places/map.py: gacha_probe`），探卡池时只买这两张 + 零用钱卡 +
+       本流派专属卡（都留 120）；买到一张后这一趟转正常购买逻辑继续买
+       （用户 2026-11-17 口径）。
+       **「球员位置」受配置开关 `扭蛋购买球员位置` 控制**（2026-12-14 用户
+       口径）：关掉后两种模式都不买、不为它探卡池、也不为它留 120；
+       「笔记继承」恒开；
     1. 品质优先级 **彩色 > 金色 > 紫色**（彩色是训练等级提升后解锁的最高品质）；
        蓝色、其他一律不买（宁可退出）。**例外**：第 7 周周六是最后一次出行，
        当天已经在步行街买到过一张卡后，「再买一次」页放开品质（蓝/其他也买，
@@ -43,8 +47,9 @@
        之后不能再从训练中获得该属性。前期买等于封掉一门训练 → **第 7 周
        （赛季最后一周）之前不买**。名单只列六维（`SURGE_NAMES`），
        「熟练度暴涨」是器材熟练度、不属于这一类，不要改成泛匹配「暴涨」；
-    6. 两张目标卡没齐之前，**非目标卡要买完还剩 120** 才买（用户 2026-11-17
-       口径）—— 留着买下一张「笔记继承 / 球员位置」，正常模式同样生效；
+    6. **启用的目标卡**没齐之前，**非目标卡要买完还剩 120** 才买（用户
+       2026-11-17 口径）—— 留着买下一张「笔记继承 / 球员位置」，正常模式
+       同样生效；关掉球员位置后只给笔记继承留；
     7. 没有合格卡就退出，不点确定。
 
 历史事故（都写在这里，避免又被改坏）：
@@ -73,6 +78,7 @@
 
 from src.tasks.ui import labels
 from src.tasks.training import attributes
+from src.tasks.training import codex
 from src.tasks.training import params
 from src.tasks.training.constants import SHOP_SEASON_WEEKS
 
@@ -94,8 +100,11 @@ LATE_CASH_WEEK = 4
 
 # 「笔记继承」「球员位置」：用户 2026-11-15 口径 —— 彩色版本是**全局第一优先**，
 # 压过零用钱卡和品质分。所有流派的出行日都先进步行街找它们；
-# 探卡池模式（`allow_others=False`）下只买这两张（其他彩卡可用闲钱）；
+# 探卡池模式（`allow_others=False`）下只买这两张（关掉「球员位置」时只剩
+# 「笔记继承」；其他彩卡可用闲钱）；
 # 买到一张后 `handle_street` 把这一趟切正常逻辑（2026-11-17 用户口径）。
+# 2026-12-14：`球员位置` 可由配置「扭蛋购买球员位置」单独关掉（见
+# `gacha_targets`），`笔记继承` 恒开。
 TOP_GACHA_NAMES = ("笔记继承", "球员位置")
 
 # 转运刷新（2026-12-03 新角色天赋）：扭蛋页右上角紫色按钮，刷新后三张卡重抽。
@@ -116,12 +125,6 @@ def top_gacha_key(name):
         if key in (name or ""):
             return key
     return None
-
-
-def is_top_gacha(card):
-    """这张扭蛋卡是不是「笔记继承 / 球员位置」的**彩色**版本？"""
-    return (card.get("quality") == "彩"
-            and top_gacha_key(card.get("name")) is not None)
 
 
 class StreetPlace:
@@ -184,18 +187,32 @@ class StreetPlace:
     def top_gacha_got(self):
         """这一局已经买到过哪几张「笔记继承 / 球员位置」（存关键字）。
 
-        用户 2026-11-15 口径：两张都到手之后，探卡池就不用再为它们留 120 了。
-        每局重置在 `flow._run_one_round`。
+        用户 2026-11-15 口径：启用的目标卡都到手之后，探卡池就不用再
+        为它们留 120 了。每局重置在 `flow._run_one_round`。
         """
         got = getattr(self, "_top_gacha_got", None)
         if got is None:
             got = self._top_gacha_got = set()
         return got
 
+    def gacha_targets(self):
+        """本局启用的目标卡：「笔记继承」恒开，「球员位置」受配置开关控制。
+
+        2026-12-14 用户口径：关掉「扭蛋购买球员位置」后，看到球员位置也不买、
+        不为它探卡池、也不为它留 120。
+        """
+        return tuple(n for n in TOP_GACHA_NAMES
+                     if n != "球员位置" or self.config.get("扭蛋购买球员位置"))
+
+    def is_top_gacha(self, card):
+        """这张卡是不是**启用中**目标卡的彩色版？"""
+        return (card.get("quality") == "彩"
+                and top_gacha_key(card.get("name")) in self.gacha_targets())
+
     def gacha_candidates(self, cards, stamina, stamina_max, money,
                          priority=None, attrs=None, caps=None, gap_limit=100,
                          week=None, day=None, allow_others=True,
-                         gacha_spent=False):
+                         gacha_spent=False, discounted=False):
         """三张卡里哪些值得买、买哪张。
 
         返回 (best, detail, all_cards)：
@@ -203,15 +220,19 @@ class StreetPlace:
         - `detail` 是给人看的候选清单（日志用）
         - `all_cards` 是全部三张（不管买不买）
 
-        `allow_others=False` = **探卡池模式**（用户 2026-11-15 口径）：
-        今天本来不该进步行街，只为「笔记继承 / 球员位置」来的；
-        其他卡只有彩色版能用闲钱买（留够 120）。买到一张目标卡后
-        `handle_street` 把这一趟切成正常模式（2026-11-17 用户口径）。
-        没买到就退出，回地图走原计划。
+        `allow_others=False` = **探卡池模式**（2026-12-14 用户口径）：
+        今天本来不该进步行街，只为启用的目标卡（笔记继承 / 球员位置）来的；
+        只买这两张的彩色版 + 零用钱卡 + **当前流派独占卡**（catalog style 层命中，
+        都留够 120）。买到一张后 `handle_street` 把这一趟切成正常模式
+        （2026-11-17 用户口径）。没买到就退出，回地图走原计划。
 
         `gacha_spent=True` = 今天已经在步行街买到过卡（`DayState.gacha_spent`）。
         第 7 周周六是最后一次出行：买到一张后「再买一次」页不再限制品质，
         蓝/其他也买（2026-12-04 用户口径）；第一张仍只买 彩/金/紫。
+
+        `discounted=True` = 本帧扭蛋页有「打折」标签（2026-12-14 用户口径）：
+        今天已经买过卡后品质白名单也放开（蓝/其他也买，仍留 120）；还没买过
+        时不放开，第一张仍只买 彩/金/紫（买张蓝卡就结束会浪费一周）。
 
         参数里 `stamina` / `money` / `week` 可能是 None（读不到）——
         读不到零用钱或价格时**不买**（买不起点「确定」游戏不扣钱、页面也不关，
@@ -223,6 +244,7 @@ class StreetPlace:
         surge_late = week is not None and week >= SHOP_SEASON_WEEKS
         cash_late = week is not None and week >= LATE_CASH_WEEK
         priority = set(priority or ())
+        targets = self.gacha_targets()
         attrs = attrs or {}
         caps = caps or {}
 
@@ -295,34 +317,56 @@ class StreetPlace:
 
         ok = []
         # 探卡池要留的零花钱：和商店同一条储备线（`shop.keep_money_before_last_day`），
-        # 钱留给「笔记继承 / 球员位置」。
+        # 钱留给**启用的**目标卡（笔记继承 / 球员位置）。
         # 2026-11-17 用户口径：第 7 周**周六起**不再留 —— 最后一次出行就在周六，
         # 再留也买不到下一张，反而挡住当天的金/彩卡。
         # 这个「最后周末」标记也用于放开品质白名单（见循环里）。
         final_weekend = (week == SHOP_SEASON_WEEKS and day in ("六", "日"))
         no_reserve = final_weekend
         probe_reserve = 0 if no_reserve else int(params.shop.keep_money_before_last_day)
-        # 两张目标卡**都到手之后**就不用再留了（用户 2026-11-15 口径）。
+        # 启用的目标卡**都到手之后**就不用再留了（用户 2026-11-15 口径）。
+        # 2026-12-14：关掉球员位置后只看笔记继承是否到手。
         got = self.top_gacha_got()
         need_reserve = (not no_reserve) and any(
-            key not in got for key in TOP_GACHA_NAMES)
+            key not in got for key in targets)
         for c in cards:
-            # 探卡池模式（用户 2026-11-15 口径）：
+            # 分类判据只看 catalog（2026-12-14 收口）：
+            #   - 未收录 → 不买（读卡时已记「未分类」+ 存证，待补录）；
+            #   - layer=never（熟练度暴涨 / 必定成功 / 升级包）→ 所有流派都不买；
+            #   - exclusive 且当前流派不在 styles 里 → 别的流派独占，跳过。
+            item = codex.lookup(c.get("name"))
+            if item is None:
+                c["reject"] = "图鉴未收录"
+                continue
+            if item.get("layer") == "never":
+                c["reject"] = "图鉴：不买"
+                continue
+            c_styles = item.get("styles") or []
+            style_match = (item.get("layer") == "style"
+                           and self.style in c_styles)
+            if item.get("exclusive") and c_styles and not style_match:
+                c["reject"] = f"{'/'.join(c_styles)}专属"
+                continue
+            # 开关关掉的「球员位置」：两种模式都不买（2026-12-14 用户口径）。
+            # 优先于下面的品质白名单和第 7 周周六的品质放开。
+            key = top_gacha_key(c.get("name"))
+            if key is not None and key not in targets:
+                c["reject"] = f"「{key}」开关关闭"
+                continue
+            # 探卡池模式（2026-12-14 用户口径，取代 2026-11-15「其它彩卡也买」）：
             #   - 目标卡「笔记继承 / 球员位置」的彩色版：照买；
-            #   - **其它彩色卡也买**：彩是最高品质（商店同价只能买紫/金）；
-            #   - 但两张目标卡还没到手时，只能用「留够 120 以上的闲钱」——
-            #     花它不能动那 120 的储备，否则目标卡真出现时买不起。
-            if not allow_others and not is_top_gacha(c):
+            #   - 零用钱卡（额外零用钱 / 超前消费）：留够 120 后买；
+            #   - **当前流派独占卡**（catalog style 层命中）：同样留 120；
+            #   - 其它彩/金/紫一律不买 —— 钱再多也不拿一张普通卡换掉一整天
+            #     （扭蛋流进店读到 ≥360 时由 `handle_street` 转正常模式）。
+            if not allow_others and not self.is_top_gacha(c):
                 price = c["price"]
                 spare = (money is not None and price is not None
                          and money - price >= probe_reserve)
-                # 2026-12-03 用户口径：零用钱卡也开绿灯（每周白拿的长期
-                # 收益），但同样不能动 120 储备。
-                buyable = (c["quality"] == "彩"
-                           or attributes.is_money_card(c["name"]))
-                if not (buyable and (spare or not need_reserve)):
-                    c["reject"] = (f"探卡池只买笔记继承/球员位置/零用钱卡"
-                                   f"（要留 {probe_reserve}）")
+                if not ((attributes.is_money_card(c["name"]) or style_match)
+                        and (spare or not need_reserve)):
+                    c["reject"] = (f"探卡池只买{'/'.join(targets)}/零用钱卡"
+                                   f"/本流派专属卡（要留 {probe_reserve}）")
                     continue
             # 品质白名单对**所有**卡生效，清空卡也不例外（用户 2026-11-04：
             # 「怎么买了一个蓝色的，不是不买吗」）。
@@ -334,7 +378,11 @@ class StreetPlace:
             #   全属性增加(蓝/50币/0) → 选「精力转换-体能」`）。
             # 2026-12-04 用户口径：第 7 周周六是最后一次出行，买到过一张卡
             # （「再买一次」页）后品质白名单也放开，蓝/其他都买。
-            if c["quality"] not in base_of and not (final_weekend and gacha_spent):
+            # 2026-12-14 用户口径：步行街打折时同样——**今天已经买过扭蛋**
+            # 才放开蓝/其他；未买过时先买彩/金/紫（第一张买蓝卡会浪费一周）。
+            if (c["quality"] not in base_of
+                    and not ((final_weekend or discounted) and gacha_spent)):
+                c["reject"] = f"{c['quality']}卡不买"
                 continue
             # 六维「XX暴涨」：第 7 周（赛季最后一周）之前不买（2026-11-15 用户口径）。
             # 周数读不到（week=None）按不买：买错的代价是封掉一门训练。
@@ -346,6 +394,7 @@ class StreetPlace:
                 continue
             # 清空卡额外一道门槛：只有精力低于阈值时才买（这时是拿精力换属性）
             if c["clear"] and not allow_clear:
+                c["reject"] = f"清空卡（精力 {stamina} ≥ {clear_limit}）"
                 continue
             # 恢复卡三类资格门槛（2026-11-08 用户口径）：立刻溢出 / 全部恢复缺口
             # ≤100 / 持续型精力过半，都不买（拒绝理由进日志，方便复盘调阈值）。
@@ -353,12 +402,7 @@ class StreetPlace:
             if why:
                 c["reject"] = why
                 continue
-            # 流派专属卡（2026-11-14 用户口径）：**先判定流派**——
-            # 符合本流派的**优先买**，不符的**跳过**。
-            card_style = attributes.card_style_target(c.get("name"), c.get("effect"))
-            if card_style is not None and card_style != self.style:
-                c["reject"] = f"{card_style}专属"
-                continue
+            # 流派独占卡已在循环开头处理：异流派跳过，命中流派的用 catalog rank。
             # 属性取向（2026-11-13）：该属性缺口不足阈值 → 不买（加了会溢出）。
             target = attributes.item_attr_target(c.get("name"))
             if target is None:
@@ -378,38 +422,43 @@ class StreetPlace:
             # 2026-11-01 15:09：卡面先渲染、价格后渲染的那一拍价格是 None，
             # 这时宁可退出等下一轮，也不能按「猜的价格」买。
             if c["price"] is None:
+                c["reject"] = "价格未出"
                 continue
             # 买不起就跳过，看下一张（2026-10-26：零用钱 50、卡片 60，
             # 旧代码照样点确定 → 停留在扭蛋页反复点）。
             if money is not None and c["price"] > money:
+                c["reject"] = f"买不起（{c['price']}>{money}）"
                 continue
             # 正常模式也留 120（用户 2026-11-17 口径）：探卡池买到目标卡会
-            # 转成正常逻辑继续买，不能把留给另一张目标卡的钱花掉。
-            if (allow_others and need_reserve and not is_top_gacha(c)
+            # 转成正常逻辑继续买，不能把留给其它启用目标卡的钱花掉。
+            if (allow_others and need_reserve and not self.is_top_gacha(c)
                     and money is not None
                     and money - c["price"] < probe_reserve):
-                c["reject"] = f"要留 {probe_reserve} 给笔记继承/球员位置"
+                c["reject"] = f"要留 {probe_reserve} 给{'/'.join(targets)}"
                 continue
             c["score"] = score(c)
-            # 属性子档：优先专项 > 推荐属性 > 其他专项 > **全属性** > 随机效果。
+            # 属性子档：优先专项 > 推荐属性 > 其他专项 > **全属性** > 随机效果 > 延迟满足。
             # 2026-12-09 用户口径：扭蛋里全属性排在其他专项之后
             # （商店的档位不变，仍是全属性最前，见 `shop.pick_shop_item`）。
-            # 「推荐属性」不再落进「其他」，否则同品质同价时会被卡片顺序
-            # 决定胜负（2026-11-13 实跑：金弹跳升级包赢了金推荐属性++）。
-            # 2026-11-14：随机效果（偶然饮料 = 随机一个属性+N）降到最后一档，
-            # 期望值只有 N/6，还可能加到不需要的属性上。
-            c["attr_rank"] = (4 if random_effect
-                              else 3 if target == "ALL"
-                              else 0 if target in priority
-                              else 1 if target == "PREFERRED" else 2)
+            # 2026-12-14 用户口径：「延迟满足」5 天后才生效，压到最后一档
+            # （catalog `late=true`，排在随机效果之后）。
+            c["attr_rank"] = (
+                5 if codex.is_late(c.get("name"))
+                else 4 if random_effect
+                else 3 if target == "ALL"
+                else 0 if target in priority
+                else 1 if target == "PREFERRED" else 2)
             # 2026-11-24 用户口径：零用钱卡是**刚需**，所有流派都优先
-            # （分类板 essential：额外零用钱 / 超前消费）。超前消费另受
+            # （catalog essential：额外零用钱 / 超前消费）。超前消费另受
             # `LATE_CASH_WEEK`（第 4 周，2026-12-07 放宽）门槛。
             c["money_rank"] = 1 if target == "CASH" else 0
-            # 2026-11-14：**符合本流派的专属卡排最前**（流派优先，品质之前）。
-            # 例：训练流里「器材暴击++」比同品质的属性卡更该买（收益率不同）。
-            c["style_rank"] = 1 if (card_style is not None
-                                    and card_style == self.style) else 0
+            # 流派独占卡：只有命中当前流派才有 rank（catalog rank；2026-12-14
+            # 训练流三张 / 小游戏强化同级 1）。排序键里流派**压过品质**。
+            c["style_rank"] = codex.style_rank(c.get("name"), self.style)
+            # 目标卡名次：笔记继承 2 > 球员位置 1（2026-12-14 用户口径）；
+            # 只认彩色版本（两张卡游戏内只有彩色）。
+            c["target_rank"] = (codex.target_rank(c.get("name"))
+                                if c.get("quality") == "彩" else 0)
             ok.append(c)
 
         detail = "、".join(
@@ -422,22 +471,21 @@ class StreetPlace:
             f"/{score(c)})" for c in cards)
         if not ok:
             return None, detail, cards
-        # 取舍顺序（用户 2026-11-07 口径：**同等条件下恢复精力的优先级最低**，
-        # 取代 2026-10-27/11-03 的「恢复卡同分要赢」；都相同再比价格）：
-        # **笔记继承/球员位置（彩色）** → **流派专属卡** → **零用钱卡** → 品质 →
+        # 取舍顺序（2026-12-14 用户口径）：
+        # **笔记继承 > 球员位置 > 零用钱卡 > 流派独占卡（rank） > 品质** →
         # 属性档 → 增强款 → 队友 → **非恢复优先** → 恢复价值 → 便宜的。
         # 非恢复卡恒为 1、恢复卡恒为 0，恢复卡只有池里全是恢复卡时才轮得到。
         # 2026-11-08 修：判据从 `recover > 0` 改成按效果文本
         # （`is_stamina_recover_card`）——「精力补充」这类**全部恢复卡 recover=0**，
         # 旧判据把它当成非恢复卡，反而排在所有恢复卡前面（同类 bug 的前提已消失）。
         #
-        # 2026-11-14：流派专属卡（符合本流派）**在同品质里优先** ——
-        # 训练流的「器材暴击++」只有训练流吃得到（收益率不同），
-        # 同品质时比普通属性卡更该买；不符合流派的已在闸门那一步跳过。
-        # 注意**不跨品质**：训练增强（紫，+3 点）不该压过运控增加+++（金，+100）。
+        # 2026-12-14：流派确实压过品质（紫器材卡也排在彩普通卡之前）；
+        # 零用钱仍在目标卡之后、流派之前；目标卡内部笔记继承 > 球员位置。
         best = max(ok, key=lambda c: (
-            int(is_top_gacha(c)),
-            c.get("money_rank", 0), c["score"], c.get("style_rank", 0),
+            c.get("target_rank", 0),
+            c.get("money_rank", 0),
+            c.get("style_rank", 0),
+            c["score"],
             -c.get("attr_rank", 2),
             bool(c.get("enhanced")), c["mate"],
             not self.is_stamina_recover_card(c.get("effect")),
