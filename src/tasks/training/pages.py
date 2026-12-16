@@ -48,6 +48,8 @@ PRIORITY = {
     # 而且它的三行卡片会被当成竖排三选一 —— 2026-11-15 用户实跑里
     # event_choice 抢走它连点「钻石购买」112 下，所以紧跟弹框。
     "stamina_recover": 6,
+    # 注册球员达到上限弹窗：同样叠加在确认编队页上，必须先于 confirm_team 认领。
+    "register_limit": 7,
     "game_title": 10,
     "construction": 20,
     "register_player": 25,
@@ -212,6 +214,15 @@ def _is_activity_map(task, texts):
     """
     return all(task.exact_text(texts, (f"第{i}章",)) is not None
                for i in (1, 2, 3))
+
+
+def _is_register_limit(task, texts):
+    """注册球员达到上限弹窗：「注册球员达到上限无法开始新的训练」。
+
+    2026-12-16 14:08 实拍：点「开始训练」时弹出，底下「确认编队 / 开始训练」还在；
+    不先认它就会被 handle_confirm_team 反复点「开始训练」（连点 12 次）。
+    """
+    return task.match_text(texts, labels.REGISTER_LIMIT_TEXTS) is not None
 
 
 def _is_confirm_team(task, texts):
@@ -529,6 +540,9 @@ def _is_match_result(task, texts):
     """
     if task.match_text(texts, "失败率") is not None:
         return False
+    # 赛前准备（含胜利预测确认页）不是比赛结算页，「胜利」大字会误命中。
+    if task.match_text(texts, "赛前准备") is not None:
+        return False
     # 2026-12-08 实拍：结算弹层的「结算」会被读成「十」、「下一步」也偶尔漏读，
     # 但「获得 + 零用钱N」奖励行和底部黄色按钮是稳定的。只认这种组合，
     # 避免商店/正文里的「获得…零用钱」把别的页面抢走。
@@ -564,10 +578,13 @@ def _is_prepare(task, texts):
     """赛前准备页：标题「赛前准备」+（跳过比赛 / 前往比赛）。
 
     两个词同时出现才算 —— 单看「跳过比赛」会撞活动赛赛程页。
+    「赛前准备 + 胜利 + 确认」（跳过比赛后的战力预测页）也归这一页。
     """
     if task.match_text(texts, "赛前准备") is None:
         return False
-    return task.match_text(texts, ("跳过比赛", "前往比赛")) is not None
+    if task.match_text(texts, ("跳过比赛", "前往比赛")) is not None:
+        return True
+    return task.exact_text(texts, labels.BUTTONS["confirm"]) is not None
 
 
 def _is_skill_select(task, texts):
@@ -968,6 +985,7 @@ _ANCHORS = {
     "breath_difficulty": _is_breath_difficulty,
     "stamina_short": _is_stamina_short,
     "stamina_recover": _is_stamina_recover,
+    "register_limit": _is_register_limit,
 }
 
 

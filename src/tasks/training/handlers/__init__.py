@@ -38,6 +38,9 @@ HANDLERS = (
     # 专注不足弹窗（「训练所需专注还差25，是否进行回复呢？」）必须在 handle_popup
     # 之前：popup 在没有「确定」时会点「取消」，于是「差 25 → 取消 → 再点训练」死循环。
     StaminaHandlers.handle_stamina_short,
+    # 注册球员达到上限弹窗（「注册球员达到上限无法开始新的训练」）叠在确认编队页上，
+    # 必须在 handle_confirm_team / handle_popup 之前：否则反复点「开始训练」（2026-12-16）。
+    EntryHandlers.handle_register_limit,
     # 「专注恢复」整页（大厅顶栏「+」进来）：三张卡只点「使用」，钻石行永不点。
     # 排在前面是因为这一页盖在大厅上，背景还能 OCR 到「训练/赛事」，
     # 交给 handle_lobby 会去点背后的按钮。
@@ -163,7 +166,7 @@ HANDLERS = (
 )
 
 # handler 的**瞬时状态**声明：谁的状态谁声明。
-# 命中别的 handler 时，这些字段自动清零（flow._reset_handler_leave_states）。
+# 命中别的 handler 时，这些字段自动清零（BaseGirlsTask._reset_handler_leave_states）。
 #
 # 为什么要有这张表：以前的写法是在 flow._handle_any 里
 #     if name != "handle_prepare": self._skip_tries = 0
@@ -191,6 +194,10 @@ LEAVE_RESETS = {
     "handle_training_day": {"_hub_ticks": 0, "_outing_wait": 0, "_outing_clicks": 0,
                             "_event_at": None,
                             "_lounge_snapshot_done": False, "_extra_train_tries": 0},
+    # 比赛日休息室（主按钮 VS/比赛）：同样有六维面板，也要拍一次快照；
+    # 字段不能和 handle_training_day 同名，否则离开重置会把当前页的计数每拍清零。
+    "handle_training_hub": {"_training_hub_ticks": 0,
+                            "_training_hub_snapshot_done": False},
     # 笔记学习页的等待/点击计数：离开这页就清零（下次遇到重新等、重新点）
     "handle_note_study": {"_note_study_wait": 0, "_note_study_clicks": 0,
                           "_note_study_pending": False},
