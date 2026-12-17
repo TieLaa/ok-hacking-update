@@ -11,7 +11,7 @@ import re
 import time
 
 from src.tasks.ui import labels
-from src.tasks.training import attributes, codex, params, roster
+from src.tasks.training import attributes, codex, config_spec, params, roster
 from src.tasks.training.constants import SHOP_SEASON_WEEKS
 from src.tasks.training.places import activities
 from src.tasks.training.places import shop
@@ -329,33 +329,28 @@ class WeekendHandlers:
     SHOP_DETAIL_REGION = (0.55, 0.12, 0.90, 0.72)
 
     def read_shop_details(self, items, money):
-        """逐张点选商品卡 → 读右侧详情，把效果文本/类别挂到 item 上。
+        """只给**图鉴未收录**的商品点开右侧详情；catalog 已知商品直接当已缓存。
 
-        2026-11-12 用户口径：商品卡只有名字/价格/品质色，**效果在右侧详情**；
-        靠 `SHOP_ITEMS` 推类别要求图鉴点亮，而每个账号点亮进度不同。
-        选中不花钱（购买是右下黄色条），一天最多 6 件。
-
-        只看值得看的：买不起的、明确蓝/白的跳过（点它们纯浪费）。
-        同一局内按名字缓存 —— 买完一件下一拍重新 OCR 时不再重复点。
+        2026-12-17 用户口径：图鉴 catalog 已覆盖全部已知商店商品（分类/目标数值
+        都在 catalog + SHOP_ITEMS / SHOP_STAMINA_ITEMS），没必要逐张点详情复认；
+        已知商品一律不点卡（否则每个新名字第一次都要点一次，光标来回跳）。
+        真正未收录的（`codex.known` 为假）才点详情识别类别，读到后写入
+        `_shop_detail_cache`（None 也缓存，避免每拍重复点同一张不认识卡）。
+        未登记商品仍一律读详情（不管买不买得起），给 `unmark/shop_item` 留样本。
         """
         cache = getattr(self, "_shop_detail_cache", None)
         if cache is None:
             cache = self._shop_detail_cache = {}
         # 最后一场比赛（第 7 周周日）不分品质：蓝/白商品的详情也要读，
         # 否则只能靠名字表判断类别，未登记的蓝卡会被漏掉。
-        final_match = self.current_day() == (SHOP_SEASON_WEEKS, "日")
+        # 已知商品一律跳过（catalog 已收录，见 docstring）。
         for item in items:
             if item["price"] == 0:
                 continue                        # 0 元（红包）直接买，不用看详情
-            # 未登记商品**一律读详情**（不管买不买得起）：详情文本会进
-            # `unmark/shop_item` 样本，之后补 `SHOP_ITEMS` 不用再回头截图。
-            if self.shop_known(item["name"]):
-                if money is not None and item["price"] > money:
-                    continue
-                if (item.get("quality") in self.SHOP_SKIP_QUALITIES
-                        and not final_match):
-                    continue
             name = item["name"]
+            if codex.known(name):
+                # catalog 已收录：分类/数值/恢复量都从表读，不点详情。
+                continue
             if name in cache:
                 detail = cache[name]            # None = 上次就没读到，别重复点
                 if detail is None:
@@ -430,7 +425,40 @@ class WeekendHandlers:
                 w in detail for w in ("商店", "上新时间", "剩余", "出行")):
             self.log_debug(f"商店：详情文本不像效果文案 → 不采信：{detail[:60]}")
             return None
+        self.note_unknown_shop_detail(item, detail, texts)
         return detail
+
+    def note_unknown_shop_detail(self, item, detail, texts):
+        """开发版（源码直跑）：未收录商品的详情页存图，供跑完后人工识别补录。
+
+        复用 `note_unknown_codex` 的存证通道（`unknown/` 目录、jpg+txt、按名字每局
+        一次）；打包版不落盘（源码直跑 = 开发版，2026-12-17 用户口径）。
+        """
+        if not config_spec.is_dev_build():
+            return
+        name = (item.get("name") or "").strip()
+        if not name or codex.known(name):
+            return
+        seen = getattr(self, "_codex_shop_detail_seen", None)
+        if seen is None:
+            seen = self._codex_shop_detail_seen = set()
+        if name in seen:
+            return
+        seen.add(name)
+        safe = re.sub(r'[\\/:*?"<>|\s]+', "_", name)[:24] or "item"
+        header = (
+            f"round={getattr(self.evidence, 'round_id', '')}\t"
+            f"商品={name}\t价格={item.get('price')}\t品质={item.get('quality')}\n"
+            f"详情={detail}\t初步分类={self.parse_shop_detail(detail) or '认不出'}")
+        try:
+            base = self.evidence.dump_unknown(
+                texts or [], f"codex_商品详情_{safe}",
+                frame=getattr(self, "frame", None),
+                step=getattr(self, "_steps", 0), header=header)
+            if base:
+                self.log_info(f"未收录商品详情存证 {base}.jpg")
+        except Exception as e:                       # noqa: BLE001
+            self.log_debug(f"未收录商品详情存证失败：{type(e).__name__}: {e}")
 
     def finish_shop(self, texts=None):
         """关店。一天只真进一次由 `_shop_day`（handle_shop 确认商店页后记账）负责。"""

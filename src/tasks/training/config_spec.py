@@ -111,7 +111,8 @@ SHOP = [
          "（属性内 优先属性 → 专属饮料 → 奇妙秘籍 → 其他 → 全属性 → 随机效果）；"
          "精力商品要过三类门槛（溢出 / 缺口 ≤ 100 / 精力过半都拒买）；"
          "店内顺序对所有流派相同，流派只决定进店时机；"
-         "扭蛋流/小游戏流第 7 周周日前只拿必拿。不买 = 只逛不买",
+         "牛奶/器材指导教程·指导书·手册/教科书为训练流专属；扭蛋流/小游戏流最后一天前"
+         "只买现金和精力；秘籍/属性饮料最后一天才买。不买 = 只逛不买",
          options=["红包→彩→金→紫", "不买"]),
 ]
 
@@ -246,6 +247,11 @@ def _packaged():
         return bool(getattr(pyappify, "app_version", "") or "")
     except Exception:                                # noqa: BLE001
         return False
+
+
+def is_dev_build():
+    """源码直跑 = 开发版（2026-12-17 用户口径）；安装包为 False。"""
+    return not _packaged()
 
 
 def build_default_config():
