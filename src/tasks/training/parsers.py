@@ -671,8 +671,321 @@ class TrainingParsersMixin:
             self.log_debug(f"球队评分：{out}（评级 {[r[1] for r in ratings]}）")
         return out
 
+    # ---------- 商店卡片：整帧 OCR + 卡片矩形归属（2026-12-20 实装） ----------
+    # 2026-12-20 用户口径：先找卡片外框矩形，再把 OCR 文字框按中心落入归属；
+    # 卡内按相对位置/内容分 名称 / 剩余·售罄 / 价格；第 7 个露头商品（被底栏裁切）
+    # 单独排除。旧的「价格往上找同列名称」逻辑留作无卡片帧兜底。
+    SHOP_CARD_SIZE = (0.085, 0.19, 0.19, 0.36)
+    SHOP_CARD_ASPECT = (0.80, 1.75)
+    SHOP_CARD_MIN_COUNT = 4
+
+    def shop_card_rects(self):
+        """在左侧货架区用 Canny 轮廓找卡片外框，返回按行/列排序的矩形列表。"""
+        frame = getattr(self, "frame", None)
+        if frame is None or not hasattr(frame, "shape"):
+            return []
+        height, width = frame.shape[:2]
+        if height <= 0 or width <= 0:
+            return []
+        try:
+            if not np.any(frame):
+                return []                     # 测试黑帧 / 无画面
+        except Exception:
+            return []
+        x0, x1 = int(0.11 * width), int(0.62 * width)
+        y0, y1 = int(0.18 * height), int(0.86 * height)
+        if x1 <= x0 or y1 <= y0:
+            return []
+        roi = frame[y0:y1, x0:x1]
+        try:
+            gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+            edges = cv2.dilate(cv2.Canny(gray, 30, 90),
+                               np.ones((3, 3), np.uint8), iterations=1)
+            contours, _ = cv2.findContours(edges, cv2.RETR_LIST,
+                                            cv2.CHAIN_APPROX_SIMPLE)
+        except Exception:
+            return []
+        min_w, max_w, min_h, max_h = self.SHOP_CARD_SIZE
+        aspect_lo, aspect_hi = self.SHOP_CARD_ASPECT
+        raw = []
+        for contour in contours:
+            x, y, w, h = cv2.boundingRect(contour)
+            rx, ry = x + x0, y + y0
+            if not (min_w * width <= w <= max_w * width):
+                continue
+            if not (min_h * height <= h <= max_h * height):
+                continue
+            if not (aspect_lo <= h / max(w, 1) <= aspect_hi):
+                continue
+            raw.append((rx, ry, w, h))
+        raw = sorted(set(raw), key=lambda r: r[2] * r[3], reverse=True)
+        out = []
+        for rect in raw:
+            rx, ry, rw, rh = rect
+            keep = True
+            for qx, qy, qw, qh in out:
+                ix = max(0, min(rx + rw, qx + qw) - max(rx, qx))
+                iy = max(0, min(ry + rh, qy + qh) - max(ry, qy))
+                if ix * iy / max(1, min(rw * rh, qw * qh)) > 0.5:
+                    keep = False
+                    break
+            if keep:
+                out.append(rect)
+        out.sort(key=lambda r: (min(1, int(((r[1] + r[3] / 2) / height) * 2)),
+                                r[0]))
+        return out
+
+    @staticmethod
+    def _shop_parse_price(text):
+        s = (text or "").strip()
+        if s in ("免费", "免费！", "免费!"):
+            return 0
+        cleaned = labels.norm_digits(s)
+        if cleaned is None:
+            return None
+        try:
+            value = int(cleaned)
+        except (TypeError, ValueError):
+            return None
+        return value if 0 <= value <= 9999 else None
+
+    def _shop_box_role(self, text):
+        s = (text or "").strip()
+        if "售罄" in s or "售磬" in s:
+            return "sold"
+        if "剩余" in s:
+            return "stock"
+        if self._shop_parse_price(s) is not None:
+            return "price"
+        if s in ("+", "++", "＋", "＋＋"):
+            return "suffix"
+        return "text"
+
+    @staticmethod
+    def _shop_has_cjk(text):
+        return any("\u4e00" <= ch <= "\u9fff" for ch in (text or ""))
+
+    def _shop_assign_card(self, rect, texts, height):
+        """把落在卡片矩形内的文字框归位，返回卡片字段字典。"""
+        rx, ry, rw, rh = rect
+        inside = []
+        for t in texts or []:
+            cx = t.x + t.width / 2
+            cy = t.y + t.height / 2
+            if (rx - 2 <= cx <= rx + rw + 2
+                    and ry - 2 <= cy <= ry + rh + 2):
+                inside.append(t)
+        inside.sort(key=lambda t: (t.y + t.height / 2, t.x))
+        name_box = None
+        price_box = None
+        stock_box = None
+        sold_box = None
+        suffix_boxes = []
+        other_boxes = []
+        price_boxes = []
+        stock_boxes = []
+        sold_boxes = []
+        name_candidates = []
+
+        for t in inside:
+            rel_y = ((t.y + t.height / 2) - ry) / max(rh, 1)
+            role = self._shop_box_role(t.name)
+            if role == "sold":
+                sold_boxes.append(t)
+            elif role == "stock":
+                stock_boxes.append(t)
+            elif role == "suffix":
+                suffix_boxes.append(t)
+            elif role == "price":
+                # 价格只在卡片下部；卡内上方多出来的数字不当价格
+                if rel_y >= 0.70:
+                    price_boxes.append(t)
+                else:
+                    other_boxes.append(t)
+            else:
+                s = (t.name or "").strip()
+                if (rel_y <= 0.45 and 2 <= len(s) <= 12
+                        and self._shop_has_cjk(s)
+                        and not any(k in s for k in labels.SHOP_BANNER_TEXTS)
+                        and "时间" not in s and "商店" not in s):
+                    name_candidates.append(t)
+                else:
+                    other_boxes.append(t)
+
+        if sold_boxes:
+            sold_box = min(sold_boxes, key=lambda t: t.y)
+            other_boxes.extend(t for t in sold_boxes if t is not sold_box)
+        if stock_boxes:
+            stock_box = min(stock_boxes, key=lambda t: t.y)
+            other_boxes.extend(t for t in stock_boxes if t is not stock_box)
+        if price_boxes:
+            price_box = max(price_boxes, key=lambda t: t.y)
+            other_boxes.extend(t for t in price_boxes if t is not price_box)
+        if name_candidates:
+            name_box = min(name_candidates, key=lambda t: t.y)
+            other_boxes.extend(t for t in name_candidates if t is not name_box)
+
+        name = name_box.name.strip() if name_box is not None else None
+        if name_box is not None and suffix_boxes:
+            same_line = [
+                t for t in suffix_boxes
+                if abs((t.y + t.height / 2)
+                       - (name_box.y + name_box.height / 2)) <= 0.06 * height
+                and t.x + t.width / 2 >= name_box.x]
+            if same_line:
+                chosen = max(same_line, key=lambda t: t.x)
+                name = name + chosen.name.strip()
+                other_boxes.extend(t for t in suffix_boxes if t is not chosen)
+            else:
+                other_boxes.extend(suffix_boxes)
+        elif suffix_boxes:
+            other_boxes.extend(suffix_boxes)
+
+        price = self._shop_parse_price(price_box.name) if price_box is not None else None
+        price_backfilled = False
+        if price is None and name and sold_box is None:
+            base = name.rstrip("+＋ ")
+            cash = SHOP_ITEMS.get(name) or SHOP_ITEMS.get(base)
+            if cash is not None and cash[0] == "cash":
+                price = cash[1]
+                price_backfilled = True
+
+        stock = None
+        if stock_box is not None:
+            m = re.search(r"\d+", stock_box.name)
+            if m:
+                stock = int(m.group(0))
+        sold = sold_box is not None or stock == 0
+        complete = bool(name) and (price is not None or sold)
+
+        quality, hue, sat = "未知", -1, -1
+        if name_box is not None:
+            qprice = price_box
+            if qprice is None:
+                qprice = Box(x=rx + int(rw * 0.45), y=ry + rh - 34,
+                             width=24, height=24, name="")
+            try:
+                quality, hue, sat = self.card_quality(name_box, qprice)
+            except Exception:
+                quality, hue, sat = "其他", -1, -1
+        if name_box is not None:
+            x = int(name_box.x + name_box.width / 2)
+            if price_box is not None:
+                y = int((name_box.y + name_box.height / 2 + price_box.y) / 2)
+            else:
+                y = int(name_box.y + name_box.height / 2)
+        else:
+            x = int(rx + rw / 2)
+            y = int(ry + rh / 2)
+        return {
+            "rect": [rx, ry, rw, rh],
+            "name": name,
+            "price": price,
+            "quality": quality,
+            "hue": hue,
+            "sat": sat,
+            "stock": stock,
+            "sold_out": bool(sold),
+            "complete": bool(complete),
+            "x": x,
+            "y": y,
+            "price_backfilled": price_backfilled,
+            "name_box": name_box,
+            "price_box": price_box,
+            "stock_box": stock_box,
+            "sold_box": sold_box,
+            "other_boxes": other_boxes,
+        }
+
+    def shop_cards_parse(self, texts):
+        """整帧 OCR → 卡片归属结果（items 给购买，complete 给完整性门禁）。"""
+        frame = getattr(self, "frame", None)
+        has_frame = bool(frame is not None and getattr(frame, "shape", None)
+                         is not None and np.any(frame))
+        rects = self.shop_card_rects() if has_frame else []
+        if not rects:
+            # 无卡片（黑帧测试夹具 / 检测失败）：由 read_shop_items 走旧文本兜底。
+            # 有真实画面但没找到卡片时标不完整，交给 handler 等下一拍。
+            return {
+                "legacy": True,
+                "complete": not has_frame,
+                "cards": [],
+                "items": [],
+                "clipped": [],
+                "unassigned": [],
+                "suspicious": [],
+            }
+        height = frame.shape[0]
+        width = frame.shape[1]
+        cards = [self._shop_assign_card(r, texts, height) for r in rects]
+        assigned = set()
+        for card in cards:
+            for key in ("name_box", "price_box", "stock_box", "sold_box"):
+                t = card.get(key)
+                if t is not None:
+                    assigned.add((t.name, (t.x, t.y, t.width, t.height)))
+            for t in card.get("other_boxes") or []:
+                assigned.add((t.name, (t.x, t.y, t.width, t.height)))
+        unassigned = []
+        suspicious = []
+        clipped = []
+        rows = {min(1, int(((c["rect"][1] + c["rect"][3] / 2) / height) * 2))
+                for c in cards}
+        last_bottom = max(c["rect"][1] + c["rect"][3] for c in cards)
+        can_clip = 0 in rows and 1 in rows
+        for t in texts or []:
+            cx = (t.x + t.width / 2) / width
+            cy = (t.y + t.height / 2) / height
+            if not (0.11 <= cx <= 0.62 and 0.18 <= cy <= 0.86):
+                continue
+            if (t.name, (t.x, t.y, t.width, t.height)) in assigned:
+                continue
+            if can_clip and last_bottom < cy * height <= last_bottom + 0.06 * height:
+                clipped.append({"text": t.name,
+                                "box": [t.x, t.y, t.width, t.height]})
+                continue
+            unassigned.append(t)
+            if self._shop_box_role(t.name) in ("stock", "sold", "price"):
+                suspicious.append(t)
+        complete = (len(cards) >= self.SHOP_CARD_MIN_COUNT
+                    and all(c["complete"] for c in cards)
+                    and not suspicious)
+        items = []
+        for c in cards:
+            if c["complete"] and not c["sold_out"]:
+                items.append({
+                    "name": c["name"],
+                    "price": c["price"],
+                    "quality": c["quality"],
+                    "hue": c["hue"],
+                    "sat": c["sat"],
+                    "x": c["x"],
+                    "y": c["y"],
+                    "sold_out": False,
+                    "stock": c["stock"],
+                })
+        return {
+            "legacy": False,
+            "complete": bool(complete),
+            "cards": cards,
+            "items": items,
+            "clipped": clipped,
+            "unassigned": unassigned,
+            "suspicious": suspicious,
+        }
+
     def read_shop_items(self, texts):
-        """解析商店左侧商品：名称 + 价格 + 卡片中心点击坐标。
+        """解析商店左侧在售商品（新：卡片矩形归属；无卡片帧走旧文本兜底）。"""
+        info = self.shop_cards_parse(texts)
+        self._shop_parse = info
+        if info.get("legacy"):
+            return self.read_shop_items_by_text(texts)
+        return info["items"]
+
+    def read_shop_items_by_text(self, texts):
+        """旧版按距离配对的商店商品解析（卡片检测失败时的兜底）。
+
+        解析商店左侧商品：名称 + 价格 + 卡片中心点击坐标。
 
         区域是**按实测网格**留的，不是按商品件数写死的：
         第二行价格实测 y≈0.746，旧上限 0.75 只剩 4px 余量，
@@ -2319,19 +2632,35 @@ class TrainingParsersMixin:
         2026-12-03 用户口径：名字就是用来数队友、算分权重的，必须尽量读全。
         窄窗 OCR 会读出「羽濑」「川」这类碎片，这里用角色表把碎片归到全名，
         再去重，避免同一人被数两次。
+        2026-12-20：错字别名（STYLE_ALIASES）也参与匹配；全名比较走
+        `labels.name_matches`，带稀有度前缀/间隔点被吃掉也能认回同一个角色。
         """
         s = (s or "").strip().translate(self.SCENE_ALIAS)
+        for wrong, right in STYLE_ALIASES.items():
+            if wrong in s:
+                s = s.replace(wrong, right)
         if any(m in s for m in labels.MANAGER_TEXTS):
             return "球队经理"
         if s in {"失败率", "决定", "训练", "休息", "比赛", "商店", "出行", "跳过"}:
             return None
         if s in labels.TRAINING_SUBJECTS:
             return None
-        hits = [n for n in roster.all_rows() if n.startswith(s) or n.endswith(s)]
+        norm_s = labels.norm_name(s)
+        hits = []
+        for n in roster.all_rows():
+            if (n.startswith(s) or n.endswith(s)
+                    or (len(norm_s) >= 2 and labels.name_matches(n, norm_s))):
+                hits.append(n)
         return hits[0] if len(hits) == 1 else None
 
     def read_scene(self, texts):
-        """场上角色：队友数（扣掉队长和经理）+ 经理在不在。"""
+        """场上角色：队友数（扣掉队长和经理）+ 经理在不在。
+
+        2026-12-20：不再沿用上一科/上一天的 `_last_scene_names`；那一帧没读到
+        名字就按 0 算，否则会把上一科的经理/队友带进本科评分。队长用
+        `effective_captain()` 归一后只扣一次；认不出队长时仍按旧口径扣掉
+        名单中的 1 人（假设队长总在场）。
+        """
         names = [n for n in (self.canon_scene_name(x) for x in self.scene_names(texts)) if n]
         # 2026-12-03 标注训练：整帧 OCR 会漏小字名字（千圣/野上/羽濑川）。
         # 全队友帧漏 1 个时名字数仍 ≥3，所以不能只在「少于 3 个」时重读；
@@ -2339,19 +2668,20 @@ class TrainingParsersMixin:
         extra = self.reread_scene_names()
         if extra:
             names = list(dict.fromkeys(names + extra))
-        # 名字牌在部分帧根本不在画面里（训练动画/遮挡），OCR 再读也读不到。
-        # 这时沿用本局上一次读到的名字，避免把队友数误记成 0。
-        if not names:
-            names = list(getattr(self, "_last_scene_names", None) or [])
-        if names:
-            self._last_scene_names = names
         manager = 1 if any(any(m in n for m in labels.MANAGER_TEXTS) for n in names) else 0
         mates = [n for n in names if not any(m in n for m in labels.MANAGER_TEXTS)]
+        captain_raw = (getattr(self, "effective_captain", lambda: "")() or "").strip()
+        captain = self.canon_scene_name(captain_raw) if captain_raw else None
+        if captain:
+            mates = [n for n in mates if n != captain]
+            mates_count = len(mates)
+        else:
+            # 队长总在场，所以队友数 = 场上名字 - 队长（- 经理已经被扣掉）
+            mates_count = max(0, len(mates) - 1)
         return {
             "names": names,
             "manager": manager,
-            # 队长总在场，所以队友数 = 场上名字 - 队长（- 经理已经被扣掉）
-            "mates": max(0, len(mates) - 1),
+            "mates": mates_count,
         }
 
     # 六维面板的行列（与 `Defs.region("attr_panel")` 内的实际版式一致，
@@ -3538,6 +3868,93 @@ class TrainingParsersMixin:
         mean_g = float(g[warm].mean())
         self.log_debug(f"技能卡{idx + 1} 暖色 {ratio:.2f} G均值 {mean_g:.0f}")
         return 3 if mean_g < 185 else 2
+
+    # 事件选项的「水平长条」形态（图像检测，不读文字）。
+    # 2026-12-19 实拍 1600x900（logs/1219-094356_接手/debug/1219-094715_noresp3s）：
+    # 三条白底圆角长条 宽≈0.54w / 高≈0.085h / cx=0.50、cy=0.34/0.47/0.60；
+    # docs/shots 的 event-item3 / event-vertical3 / story-choice / sim-software /
+    # izumi-question / event-choice-agree（彩底+左侧头像）/ pay-to-play 同形态。
+    # 阈值全按画幅比例，不写死像素，换分辨率不用重调。
+    CHOICE_BAR_BRIGHT = 210          # 灰度亮度：白底≈245，彩底/渐变条也 >210
+    CHOICE_BAR_W = (0.35, 0.70)      # 长条宽 / 屏宽
+    CHOICE_BAR_H = (0.04, 0.12)      # 长条高 / 屏高
+    CHOICE_BAR_CX = (0.40, 0.60)
+    CHOICE_BAR_CY = (0.18, 0.78)
+    CHOICE_BAR_MIN_ASPECT = 3.0
+
+    def choice_bars(self, frame=None):
+        """事件页 2/3 选 1 的「水平圆角长条」选项框（只看图像形态，不读文字）。
+
+        用户 2026-12-19 口径：选项内容改了不该再补判据，认「长条」这个形态本身。
+        做法：亮填充连通域 + 闭合文字/头像缺口 → 按宽高比/居中/长宽比筛。
+        白底和彩底都命中；结果页/报告页由 `choice_bar_options` 的页面闸门挡掉。
+        返回按 y 从上到下的 Box 列表（name="选项长条"）。
+        """
+        image = self.frame if frame is None else frame
+        if image is None:
+            return []
+        h, w = image.shape[:2]
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+        mask = (gray > self.CHOICE_BAR_BRIGHT).astype(np.uint8) * 255
+        # 闭合条内文字/头像留下的暗洞；3%w × 1.5%h 只补洞，不会把相邻长条连起来
+        # （实测条间距≈0.13h，远大于 0.015h）。
+        mask = cv2.morphologyEx(
+            mask, cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_RECT,
+                                      (max(3, int(w * 0.03)),
+                                       max(3, int(h * 0.015)))))
+        n, _lab, stats, _cent = cv2.connectedComponentsWithStats(mask, 8)
+        boxes = []
+        for i in range(1, n):
+            x, y, bw, bh, _area = stats[i]
+            if not (self.CHOICE_BAR_W[0] * w <= bw <= self.CHOICE_BAR_W[1] * w):
+                continue
+            if not (self.CHOICE_BAR_H[0] * h <= bh <= self.CHOICE_BAR_H[1] * h):
+                continue
+            cx = (x + bw / 2) / w
+            cy = (y + bh / 2) / h
+            if not (self.CHOICE_BAR_CX[0] <= cx <= self.CHOICE_BAR_CX[1]):
+                continue
+            if not (self.CHOICE_BAR_CY[0] <= cy <= self.CHOICE_BAR_CY[1]):
+                continue
+            if bw / max(bh, 1) < self.CHOICE_BAR_MIN_ASPECT:
+                continue
+            boxes.append(Box(name="选项长条", x=int(x), y=int(y),
+                             width=int(bw), height=int(bh)))
+        boxes.sort(key=lambda b: b.y)
+        return boxes
+
+    def choice_bar_options(self, texts):
+        """长条选项 + 条内 OCR 文本；带页面闸门，返回空 = 本页不能按长条选。
+
+        闸门：有「下一步」= 结算/报告页（park-result 的「工资/获得」两条不是选项）；
+        命中别的页面签名 = 让位（和 handle_event_choice 同一口径）。
+        文字只用来「选哪条」，认形完全靠 `choice_bars`。
+        """
+        bars = self.choice_bars()
+        if len(bars) < 2:
+            return []
+        if self.match_text(texts, "下一步") is not None:
+            return []
+        from src.tasks.training import page_signatures
+        if page_signatures.page_is_other(self, texts, "event_choice"):
+            return []
+        opts = []
+        for bar in bars:
+            inside = [t for t in texts
+                      if bar.x <= t.x + t.width / 2 <= bar.x + bar.width
+                      and bar.y <= t.y + t.height / 2 <= bar.y + bar.height]
+            names = [t for t in inside
+                     if 2 <= len(t.name.strip()) <= 30
+                     and not t.name.strip().isdigit()]
+            name_box = max(names, key=lambda t: t.height) if names else None
+            opts.append({
+                "bar": bar,
+                "name_box": name_box,
+                "name": name_box.name.strip() if name_box else "?",
+                "effects": [t for t in inside if any(ch.isdigit() for ch in t.name)],
+            })
+        return opts
 
     # 选项文字里括号包的附加信息（「(消耗10零用钱)」/「（消耗20精力）」）。
     # 价格/消耗写在括号里，不算选项正文 —— 判数字之前先剥掉。
