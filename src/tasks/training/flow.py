@@ -8,12 +8,11 @@ import time
 
 from ok.task.exceptions import TaskDisabledException
 
-from src.tasks.training import pages, params, prep, results, roster
+from src.tasks.training import codex, pages, params, prep, results, roster, winter_review
 from src.tasks.training.handlers.match import new_match_flags
 from src.tasks.training.strategy import styles
 from src.tasks.ui import labels
 from src.util.emergency_stop import STOP
-from src.util.log_fallback import ensure_run_log
 
 # 点击流水 / 事件截图的落盘细节**全部在 src/tasks/evidence.py**（2026-11-10 归口：
 # 原来这里和各 handler 各自拼路径，一共 7 个写入点）。本文件只决定「存什么」。
@@ -208,6 +207,10 @@ class TrainingFlowMixin:
                 self._steps,
                 captain=getattr(self, "_style_name", "") or self.configured_captain(),
                 style=getattr(self, "_style", "") or "")
+            try:
+                winter_review.write_round_report(self)
+            except Exception as e:                    # noqa: BLE001
+                self.log_warning(f"冬季审查包写盘失败：{type(e).__name__}: {e}")
 
     def start_round_evidence(self):
         """定下本局的存证目录（回大厅之后调用：那段时间不属于这一局）。"""
@@ -227,10 +230,8 @@ class TrainingFlowMixin:
         # 每局重置：这一局已经买到过哪几张「笔记继承 / 球员位置」（见
         # `places/street.top_gacha_got`）。不清就会拿上一局的记录少留 120。
         self._top_gacha_got = set()
-        # 日志文件自检（2026-11-10）：GUI 跑任务时 ok 的 FileHandler 会失踪，
-        # 整场运行没有日志落盘。这里每次开局确认一次，没有就由我们补一个
-        # 写 logs/run.log 的 handler（细节见 src/util/log_fallback.py）。
-        ensure_run_log()
+        # 日志由 ok-script 自己落盘（3.0.19 起走 QueueListener，3.0.29 起 UI 日志投递
+        # 失败时文件日志也会保活）；旧的 logs/run.log 兜底已移除，见 docs/PROMPT_PLAYBOOK.md。
         # 暂停中不要开新局（刷分模式会在两局之间回来）：等着，继续后接着开
         self.wait_while_paused()
         # MCP / GUI 双入口：定本次运行的产物根。MCP 的 runner 已经 reset+verify 过，
@@ -281,6 +282,7 @@ class TrainingFlowMixin:
         # 运行期状态每次开局都要清（2026-10-29 实机：连开第二把时任务秒退，
         # 因为 _register_stage 还停在上次的 "back"，run() 的终点判据立刻命中）
         self.reset_run_state()
+        self._winter_guard = True
         self.log_info(f"流派：{self.style}")
         # 用户 2026-11-04 口径：「2000 步的限制不要了」—— 正常运行**不封顶**。
         # 只有 MCP 的 tick harness（`tools/mcp/training_tick.py`）会用
@@ -316,6 +318,9 @@ class TrainingFlowMixin:
                 return False
             # 暂停：框架不会打断 run()，这里自己挂住（不退出、不丢进度）
             self.wait_while_paused()
+            # 冬季未知：开发版原地等推理（不点击、不涨步数、不触发看门狗）
+            if self._winter_waiting(interval):
+                continue
             self._steps += 1
 
             # 本拍只用这一帧：识别、存证、调试包都从它来。
@@ -461,7 +466,15 @@ class TrainingFlowMixin:
                 self._unknown_count = 0
             self._unknown_count = getattr(self, "_unknown_count", 0) + 1
             if self._unknown_count >= self.UNKNOWN_STOP_TICKS:
-                self.dump_unknown(texts, "unknown")
+                # 冬季赛季：认不出的页面先记证据；开发版原地等推理，安装版提示后停止
+                if winter_review.guard_active(self):
+                    waited = winter_review.guard_unknown(
+                        self, "page", key or "未知页面", texts,
+                        detail="未知页面连续多拍无进展")
+                    if waited:
+                        continue
+                else:
+                    self.dump_unknown(texts, "unknown")
                 self.ui_note("识别", f"未知页面连续 {self.UNKNOWN_STOP_TICKS} 拍没有推进，"
                                     "已存证，任务停止", "停止")
                 self.log_error(f"未知页面连续 {self.UNKNOWN_STOP_TICKS} 拍没推进"
@@ -475,6 +488,37 @@ class TrainingFlowMixin:
         self.log_warning(f"达到最大操作数 {max_steps}，停止")
         return False
 
+    def _winter_waiting(self, interval):
+        """冬季未知等待：开发版停手保留当前页，清单补上后自动继续。"""
+        state = getattr(self, "_winter_wait", None)
+        if not state:
+            return False
+        now = time.time()
+        self._sig_after_click = None
+        self._no_change = 0
+        self._last_click_at = 0.0
+        self._sig_changed_at = now
+        if now - state.get("last_log", state.get("since", now)) >= 30:
+            state["last_log"] = now
+            self.log_info(f"冬季等待推理：{state.get('kind')}「{state.get('name')}」"
+                          f"已等 {int(now - state.get('since', now))} 秒")
+        kind, name = state.get("kind"), state.get("name")
+        if kind in ("shop", "gacha"):
+            codex.reload()
+            resolved = codex.known(name)
+        else:
+            sig = winter_review.resume_signal()
+            resolved = (sig.get("kind") == kind and sig.get("name") == name)
+            if resolved:
+                winter_review.clear_resume()
+        if resolved:
+            winter_review.clear_wait(self)
+            self.log_info(f"冬季推理已补齐：{kind}「{name}」→ 继续当前页面")
+            self.ui_note("冬季图鉴", f"已补齐：{name}", "继续")
+            return False
+        self.sleep(0.5)
+        return True
+
     def reset_run_state(self):
         """每次 run() 开始时清掉「上一局遗留」的运行期状态。
 
@@ -482,6 +526,9 @@ class TrainingFlowMixin:
         - `_register_stage == "back"` → 第二把秒退「任务完成」（2026-10-29 实机）；
         - 商品/商店标记、卡死计数、快进标记带到新的一局。
         """
+        # 冬季赛季未知拦截（2026-12-24）：真实运行才启用，单测夹具不受影响
+        self._winter_guard = False
+        winter_review.reset(self)
         self._register_stage = None
         self._reg_ticks = 0
         self._prep_wait = None
@@ -497,6 +544,8 @@ class TrainingFlowMixin:
         self._shop_parse = None             # 最近一次商店卡片解析信息（完整性门禁）
         self._shop_incomplete_ticks = 0     # 商店卡片连续不完整拍数
         self._shop_detail_cache = None      # 未登记商品详情缓存（跨局清）
+        self._shop_frozen_names = set()     # 新版冻卡：今日跳过名单
+        self._winter_shop_scan_key = None   # 新版商店翻页扫描：按进店 key 只扫一次
         self._gacha_refresh_pending = False  # 扭蛋转运刷新：上一局刷过后是否还没重判
         self._arcade_wait_since = 0.0
         self._no_change = 0
@@ -692,10 +741,28 @@ class TrainingFlowMixin:
         顶栏的日期/专注/零用钱不是推进控件（2026-12-08 买扭蛋提示页
         把 `44/130` 当锚点连点了两下），按 y 坐标排除顶栏。
         """
+        def _panel_stat(t):
+            """雪原属性面板/建筑卡/纯数字动画文字不是推进控件。"""
+            s = t.name.strip()
+            cx = (t.x + t.width / 2) / max(self.width, 1)
+            cy = (t.y + t.height / 2) / max(self.height, 1)
+            if cy >= 0.66 and cx < 0.72:
+                return True
+            if cx < 0.28 and 0.20 <= cy <= 0.72:
+                return True
+            if sum("\u4e00" <= ch <= "\u9fff" for ch in s) < 2:
+                return True
+            return ("/" in s or "%" in s) and any(ch.isdigit() for ch in s)
+
+        # 雪原休息室/科目/结算过渡页：带建筑卡时任何文字都不是推进锚点，宁可等下一拍
+        joined = " ".join((t.name or "") for t in texts)
+        if "球场" in joined and "餐车" in joined and "营舍" in joined:
+            return None
         cands = [t for t in texts
                  if len(t.name.strip()) >= 2
-                 and (t.y + t.height / 2) / self.height >= 0.12
-                 and not any(w in t.name for w in self.UNKNOWN_BUTTON_WORDS)]
+                 and (t.y + t.height / 2) / self.height >= 0.16
+                 and not any(w in t.name for w in self.UNKNOWN_BUTTON_WORDS)
+                 and not _panel_stat(t)]
         if not cands:
             return None
         return max(cands, key=lambda t: len(t.name.strip()))

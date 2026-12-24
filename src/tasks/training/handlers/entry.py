@@ -9,6 +9,7 @@ from src.tasks.training import roster
 from src.tasks.training import page_signatures
 from src.tasks.training import prep, prep_slots
 from src.tasks.ui import Defs
+from src.tasks.training import winter_review
 from src.tasks.ui import labels
 
 
@@ -31,6 +32,43 @@ class EntryHandlers:
         self.log_info("游戏标题页：点「点击进入」")
         return True
 
+    def handle_winter_static(self, texts):
+        """雪原越冬纯展示页：天气、营地说明、功能建筑详情、越冬合训导览（各有唯一出口）。"""
+        # 「雪原越冬合训」导览页：右下角黄色「下一步」；剧情页 handler 会点空白卡死
+        if (self.match_text(texts, ("雪原越冬合训", "越终合训", "越冬合训")) is not None
+                and self.match_text(texts, labels.BUTTONS["next"]) is not None):
+            if not self.click_button("next", texts=texts, after_sleep=0.6, must=False):
+                self.click(int(self.width * 0.772), int(self.height * 0.905),
+                           after_sleep=0.6)
+            self.log_info("雪原越冬合训：点「下一步」")
+            return True
+        # 天气展示页（第 2 条实拍）：当前目标/当前温度/目标达成奖励，只有右上角 X
+        if (self.match_text(texts, "目标达成奖励") is not None
+                or (self.match_text(texts, "当前目标") is not None
+                    and self.match_text(texts, ("当前温度", "对手情况")) is not None)):
+            close = self.exact_text(texts, ("X", "×"))
+            if close is not None and close.x >= self.width * 0.60:
+                self.click_box(close, after_sleep=0.5)
+            else:
+                self.click(int(self.width * 0.931), int(self.height * 0.116),
+                           after_sleep=0.5)
+            self.log_info("天气展示页：点右上角 X")
+            return True
+        # 营地建筑说明弹窗：背景 OCR 也会读到「建筑详情」，必须先认这页；
+        # X 在弹窗右上角（实测约 0.777, 0.187），OCR 读不到它的字。
+        if self.match_text(texts, "营地建筑说明") is not None:
+            self.click(int(self.width * 0.777), int(self.height * 0.187),
+                       after_sleep=0.5)
+            self.log_info("营地建筑说明：点 X 关闭")
+            return True
+        # 功能建筑详情（球场/餐车/营舍）：纯展示，左上角返回
+        if self.match_text(texts, "建筑详情") is not None:
+            self.click(int(self.width * 0.028), int(self.height * 0.053),
+                       after_sleep=0.6)
+            self.log_info("功能建筑详情：点左上角返回")
+            return True
+        return False
+
     def handle_dialog_continue(self, texts):
         """剧情/提示：右上角有「跳过」就点，否则交给 handle_story_arrow 连点推进。
 
@@ -48,8 +86,8 @@ class EntryHandlers:
                 or len(self.options_not_paragraph(texts)) >= 2
                 or len(self.choice_bar_options(texts)) >= 2):
             return False
-        if self.has_story_arrow():
-            return False
+        # 2026-12-24 实拍（第7周星期一）：带「跳过」的对话页点了 51 次底部中间都不动；
+        # 顶部「跳过」在右上角时先点它（三选一/选项页仍由上面的让位判据排除）。
         skip = self.match_text(self.texts_in_region(texts, "top_right"),
                               ("跳过", labels.TAP_TO_CONTINUE))
         if skip is not None:
@@ -95,6 +133,19 @@ class EntryHandlers:
         if page_signatures.page_is_other(self, texts, "story_arrow"):
             return False
 
+        # 建筑详情/天气展示页/营地说明已在更早的 handle_winter_static 处理。
+        # 雪原越冬合训导览页有「下一步」：让位给 handle_winter_static 直接点按钮，
+        # 不能按剧情页去点底部中间空白（2026-12-24 实跑连点 10 次）。
+        if (self.match_text(texts, ("雪原越冬合训", "越终合训", "越冬合训")) is not None
+                and self.match_text(texts, labels.BUTTONS["next"]) is not None):
+            return False
+        if (self.match_text(texts, "暴风雪预警") is not None
+                and self.match_text(texts, "迎战") is not None):
+            target = self.exact_text(texts, ("迎战",)) or self.match_text(texts, "迎战")
+            self.click_box(target, after_sleep=0.6)
+            self.log_info("暴风雪预警：点「迎战」")
+            return True
+
         # 训练事件 / 只有 ▼ 的剧情页（实机 2026-10-26）：右下角白色 ▼ 是最可靠的信号。
         # 这类页面没有长台词，旧判据认不出来，会一直卡在「没见过」。
         # 竖向三选一（如「更衣室加设空衣柜 / JellyRabbit毛绒玩具 / 了解千圣的想法」）
@@ -105,7 +156,7 @@ class EntryHandlers:
         # （用户看到「3选1选了第2个、恢复30精力」就是这个盲点，三局全中）。
         # 现在找到了选项组就直接点第一个，不再隔空点▼。
         vchoices = self._vertical_choice(texts)
-        if (self.match_text(texts, ("训练事件", "球星卡生效")) is not None
+        if (self.match_text(texts, ("训练事件", "球星卡生效", "度过暴风雪")) is not None
                 or self.has_story_arrow()
                 or vchoices is not None):
             if vchoices is not None and not self.has_story_arrow():
@@ -270,6 +321,12 @@ class EntryHandlers:
             # 不回写「指定队长」——配置里始终是「没指定」。
             if self.style_for_name(current):
                 self._style_name = current
+            elif winter_review.guard_active(self):
+                # 2026-12-24：角色表/流派查不到的新角色 → 记入冬季清单，开发版等待推理
+                if winter_review.guard_unknown(
+                        self, "character", current, texts,
+                        detail="选队长页读到名字但角色表/流派认不出"):
+                    return True
             self.log_info(f"选队长：沿用「{current}」→ 下一步")
         else:
             self.flow_click("captain_card", after_sleep=0.5)

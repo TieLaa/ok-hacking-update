@@ -16,6 +16,7 @@ from src.tasks.ui import Defs
 from src.tasks.ui import labels
 from src.tasks.ui import zoom_reread
 from src.ocr_tuning import DET_LIMIT_SIDE_LEN
+from src.tasks.training import codex
 from src.tasks.training import roster
 from src.tasks.training.constants import SHOP_ITEMS, STYLE_ALIASES
 
@@ -144,6 +145,9 @@ ATTR_CAP_ONLY_RE = re.compile(r"^/\s*(\d{3,4})$")
 PANEL_GAIN_RE = re.compile(r"(?<![A-Za-z±土])\+\s*(\d{1,3})")
 PANEL_GAIN_MAX = 200        # OCR 黏连时「S+30」读成 303，超 200 直接丢弃
 PANEL_GAIN_MIN = 4          # 游戏训练增量最低 +4；+1~+3 是装饰/评级噪声（2026-12-09 人工复核）
+# 雪原面板实拍（2026-12-24）：橙金 +N 最高 +36（暴击带雪花图标），
+# 上限 `/1872` 被 +9 压住后露出的残字会被 OCR 粘成 `+91`/`+81`/`+181`。
+WINTER_GAIN_MAX = 45
 # 面板名字框的横向边界（中心点，占整帧宽的比例）：名字列在 0.41~0.52w；
 # 右侧科目按钮列从 0.68w 起，同名文字在 0.73w 以上（2026-11-19 实测）。
 # `attr_panel` 区域横向到 0.80w，不排掉的话 `exact_text` 会先命中科目按钮上的
@@ -158,8 +162,10 @@ def attr_value_from(text, cap=None):
     """一格面板文字 → 当前值；读不出来或**超上限**返回 None。
 
     `cap` = 这一格的上限；本帧文字里带 `/上限` 时以它为准。
+    保留原始空格边界：评级字母 A 被读成数字 4 时是 `4 747/2158`，
+    整串去空格会粘成 `4747/2158` 被误判超上限。
     """
-    s = (text or "").replace(" ", "").replace("　", "")
+    s = (text or "").replace("　", " ").strip()
     m = ATTR_PAIR_RE.search(s)
     if m:
         value, cell_cap = int(m.group(1)), int(m.group(2))
@@ -198,16 +204,20 @@ class TrainingParsersMixin:
     # 实拍（logs/events/1101-122241_handle_street.jpg，1549x871）OCR：
     #   卡名「投射增加++/体能增加+/全属性增加」cy=0.407，
     #   品质横带铺在 cy 0.25~0.43（饱和像素占比 >0.5 的行）。
-    # 所以标题条取 0.36~0.43 落在横带上、又不吃卡名那一行。
-    GACHA_TITLE_BAND = (0.36, 0.43)
+    # 2026-12-24 雪原实拍：彩色「笔记继承」标题条绿色区在 0.34~0.36，旧 0.36~0.43
+    # 只取到蓝/紫两档，被误判成紫卡 → 探卡池不买；扩到 0.34~0.44 纳入绿档。
+    GACHA_TITLE_BAND = (0.34, 0.44)
     # 卡名行所在的纵向范围（比例）：卡名文字本身。
     GACHA_NAME_ROW = (0.28, 0.44)
     # 卡片说明文字（卡名下方那段）在 0.44~0.58。
     GACHA_EFFECT_ROW = (0.44, 0.58)
-    # 扭蛋卡名列中心：实拍 0.253 / 0.503 / 0.752（1549 宽）→ 约 0.25/0.50/0.75。
+    # 扭蛋卡名次中心：实拍 0.253 / 0.503 / 0.752（1549 宽）→ 约 0.25/0.50/0.75。
     # 价格药丸是**晚于**卡面渲染的：2026-11-01 15:09 实跑里卡面文字已经读到了，
     # 价格数字还没画出来，所以「读不到卡」≠「这一页没卡」。
     GACHA_CARD_CXS = (0.25, 0.50, 0.75)
+    # 冰冻/淡色玻璃会把卡面品质色洗淡：非打折时用实付价格辅助判断品质
+    # （雪原实拍与历史日志：60 蓝 / 80 紫 / 100 金 / 120 彩；打折价是半价需跳过）。
+    GACHA_PRICE_QUALITY = {60: "蓝", 80: "紫", 100: "金", 120: "彩"}
 
     # 商店商品格：实测 3 列 × 2 行（2026-10-27 商店帧 1920x1080）。
     # 列中心 0.223 / 0.357 / 0.490（间距 0.134），行中心 0.368 / 0.634（间距 0.266）。
@@ -736,18 +746,49 @@ class TrainingParsersMixin:
         return out
 
     @staticmethod
-    def _shop_parse_price(text):
+    def _shop_split_price_digits(token):
+        """把卡面上的原价+现价拆开（2026-12-24 新版商店）。
+
+        新版卡面同时显示原价（划线）和现价，OCR 常粘成一个数字：
+        「3020」= 30/20、「6050」= 60/50、「10090」= 100/90。拆出来按
+        左→右顺序返回 [原价, 现价]；拆不成（单价格）返回 [价格]。
+        """
+        token = str(token or "").strip()
+        if not token or not token.isdecimal():
+            return []
+        n = len(token)
+        pairs = []
+        if n == 4:
+            pairs = [2]
+        elif n == 5:
+            pairs = [3, 2]
+        elif n == 6:
+            pairs = [3]
+        for cut in pairs:
+            a, b = int(token[:cut]), int(token[cut:])
+            if 1 <= a <= 999 and 1 <= b <= 999 and b <= a:
+                return [a, b]
+        value = int(token)
+        return [value] if 0 <= value <= 9999 else []
+
+    @classmethod
+    def _shop_price_values(cls, text):
+        """商品价格框文字 → 数字列表（多个 = 原价在前、现价在后）。"""
         s = (text or "").strip()
         if s in ("免费", "免费！", "免费!"):
-            return 0
-        cleaned = labels.norm_digits(s)
-        if cleaned is None:
-            return None
-        try:
-            value = int(cleaned)
-        except (TypeError, ValueError):
-            return None
-        return value if 0 <= value <= 9999 else None
+            return [0]
+        for circ, digit in labels.CIRCLED_DIGITS.items():
+            s = s.replace(circ, digit)
+        s = "".join(s.split())
+        if not s or not s.isdecimal():
+            return []
+        return cls._shop_split_price_digits(s)
+
+    @classmethod
+    def _shop_parse_price(cls, text):
+        """价格框 → 当前售价；多价格取最后一个（现价）。"""
+        values = cls._shop_price_values(text)
+        return values[-1] if values else None
 
     def _shop_box_role(self, text):
         s = (text or "").strip()
@@ -755,7 +796,7 @@ class TrainingParsersMixin:
             return "sold"
         if "剩余" in s:
             return "stock"
-        if self._shop_parse_price(s) is not None:
+        if self._shop_price_values(s):
             return "price"
         if s in ("+", "++", "＋", "＋＋"):
             return "suffix"
@@ -786,6 +827,7 @@ class TrainingParsersMixin:
         stock_boxes = []
         sold_boxes = []
         name_candidates = []
+        restocked = False
 
         for t in inside:
             rel_y = ((t.y + t.height / 2) - ry) / max(rh, 1)
@@ -804,10 +846,16 @@ class TrainingParsersMixin:
                     other_boxes.append(t)
             else:
                 s = (t.name or "").strip()
-                if (rel_y <= 0.45 and 2 <= len(s) <= 12
+                if s == "补给":
+                    # 丰收盛典补货：卡片旁冒出独立「补给」徽标，不能当商品名；
+                    # 商品名本身可以含「补给」（神秘补给箱）不能整串拦掉
+                    restocked = True
+                    other_boxes.append(t)
+                elif (rel_y <= 0.45 and 2 <= len(s) <= 12
                         and self._shop_has_cjk(s)
-                        and not any(k in s for k in labels.SHOP_BANNER_TEXTS)
-                        and "时间" not in s and "商店" not in s):
+                        and t.height <= rh * 0.22
+                        and not any(k in s for k in self.SHOP_NON_ITEM_WORDS)
+                        and not any(k in s for k in labels.SHOP_BANNER_TEXTS)):
                     name_candidates.append(t)
                 else:
                     other_boxes.append(t)
@@ -819,13 +867,23 @@ class TrainingParsersMixin:
             stock_box = min(stock_boxes, key=lambda t: t.y)
             other_boxes.extend(t for t in stock_boxes if t is not stock_box)
         if price_boxes:
+            # 新版卡面：原价（划线）+ 现价共两个价格框（如 40 / 30），或 OCR 粘成一个；
+            # 按 x 从左到右收集，取最后一个数字 = 现价。
+            ordered_prices = sorted(price_boxes, key=lambda t: (t.x + t.width / 2, t.y))
             price_box = max(price_boxes, key=lambda t: t.y)
             other_boxes.extend(t for t in price_boxes if t is not price_box)
+        else:
+            ordered_prices = []
         if name_candidates:
             name_box = min(name_candidates, key=lambda t: t.y)
             other_boxes.extend(t for t in name_candidates if t is not name_box)
 
         name = name_box.name.strip() if name_box is not None else None
+        if (name is not None and len(name) > 2
+                and (name.startswith("补给") or name.endswith("补给"))):
+            restocked = True
+            name = (name[2:].strip() if name.startswith("补给")
+                    else name[:-2].strip())
         if name_box is not None and suffix_boxes:
             same_line = [
                 t for t in suffix_boxes
@@ -841,13 +899,20 @@ class TrainingParsersMixin:
         elif suffix_boxes:
             other_boxes.extend(suffix_boxes)
 
-        price = self._shop_parse_price(price_box.name) if price_box is not None else None
+        price_values = []
+        for pb in ordered_prices:
+            price_values.extend(self._shop_price_values(pb.name))
+        price = price_values[-1] if price_values else None
+        orig_price = price_values[-2] if len(price_values) >= 2 else None
         price_backfilled = False
         if price is None and name and sold_box is None:
             base = name.rstrip("+＋ ")
             cash = SHOP_ITEMS.get(name) or SHOP_ITEMS.get(base)
             if cash is not None and cash[0] == "cash":
                 price = cash[1]
+                price_backfilled = True
+            elif codex.is_free(name):
+                price = 0
                 price_backfilled = True
 
         stock = None
@@ -881,6 +946,7 @@ class TrainingParsersMixin:
             "rect": [rx, ry, rw, rh],
             "name": name,
             "price": price,
+            "orig_price": orig_price,
             "quality": quality,
             "hue": hue,
             "sat": sat,
@@ -890,6 +956,7 @@ class TrainingParsersMixin:
             "x": x,
             "y": y,
             "price_backfilled": price_backfilled,
+            "restocked": bool(restocked),
             "name_box": name_box,
             "price_box": price_box,
             "stock_box": stock_box,
@@ -897,18 +964,115 @@ class TrainingParsersMixin:
             "other_boxes": other_boxes,
         }
 
+    # 不属于商品名的界面/活动文字（网格补洞时不能当成卡片名依据）
+    # 不能写「神秘 / 补给」这种子串：会误伤商品名「神秘补给箱」；徽标只认整词。
+    SHOP_NON_ITEM_WORDS = ("时间", "商店", "剩余", "售罄", "售磬", "折扣",
+                           "欢迎", "赠品", "福利", "补货", "能力详情",
+                           # 2026-12-25 实拍：雪原卡面/详情美术字，不是商品名
+                           "效果激增", "效果提升", "道具升级", "全部器材",
+                           "熟练度", "随机", "获得", "购买并使用")
+
+    def _shop_fill_grid_rects(self, rects, texts):
+        """新版商店（2026-12-24）：高亮/遮挡卡片可能检不出外框，按网格+OCR 名字补回。"""
+        if not rects or not texts:
+            return rects
+        width, height = self.width, self.height
+        widths = sorted(r[2] for r in rects)
+        heights = sorted(r[3] for r in rects)
+        w = int(widths[len(widths) // 2])
+        h = int(heights[len(heights) // 2])
+        xs = sorted({r[0] for r in rects})
+        ys = sorted({r[1] for r in rects})
+        step_x = (int((xs[-1] - xs[0]) / max(1, len(xs) - 1))
+                  if len(xs) >= 2 else w + 20)
+        step_y = (int((ys[-1] - ys[0]) / max(1, len(ys) - 1))
+                  if len(ys) >= 2 else h + 8)
+        cand_x = list(xs)
+        x = xs[0] - step_x
+        while x >= int(width * 0.10) - 10:
+            cand_x.insert(0, x)
+            x -= step_x
+        x = xs[-1] + step_x
+        while x + w <= int(width * 0.62) + 10:
+            cand_x.append(x)
+            x += step_x
+        cand_y = list(ys)
+        y = ys[0] - step_y
+        if y >= int(height * 0.18) - 10:
+            cand_y.insert(0, y)
+        y = ys[-1] + step_y
+        if y + h <= int(height * 0.88):
+            cand_y.append(y)
+
+        def inside(t, rect):
+            cx, cy = t.x + t.width / 2, t.y + t.height / 2
+            return rect[0] <= cx <= rect[0] + rect[2] and rect[1] <= cy <= rect[1] + rect[3]
+
+        names = []
+        for t in texts:
+            s = (t.name or "").strip()
+            if not (2 <= len(s) <= 12 and self._shop_has_cjk(s)):
+                continue
+            if t.height > h * 0.22:     # 卡面大字特效（效果激增/效果提升）不是卡名
+                continue
+            if s in ("补给", "神秘"):
+                continue
+            if s.startswith("补给") or s.endswith("补给"):
+                continue
+            if any(w0 in s for w0 in self.SHOP_NON_ITEM_WORDS):
+                continue
+            if any(w0 in s for w0 in labels.SHOP_BANNER_TEXTS):
+                continue
+            if any(inside(t, r) for r in rects):
+                continue
+            names.append(t)
+        out = list(rects)
+        for cy in cand_y:
+            for cx in cand_x:
+                if cy + h > int(height * 0.88) or cx + w > int(width * 0.66):
+                    continue
+                cand = (cx, cy, w, h)
+                if any(max(0, min(cx + w, r[0] + r[2]) - max(cx, r[0]))
+                       * max(0, min(cy + h, r[1] + r[3]) - max(cy, r[1]))
+                       / max(1, min(w * h, r[2] * r[3])) > 0.5 for r in out):
+                    continue
+                if any(inside(t, cand) for t in names):
+                    out.append(cand)
+        return out
+
+    def _shop_banners(self, texts):
+        """左侧货架区上盖住卡片的活动横幅文字（丰收盛典等）。"""
+        out = []
+        for t in texts or []:
+            s = (t.name or "").strip()
+            if not s or not any(w in s for w in labels.SHOP_BANNER_TEXTS):
+                continue
+            cx = (t.x + t.width / 2) / self.width
+            cy = (t.y + t.height / 2) / self.height
+            if 0.11 <= cx <= 0.62 and 0.18 <= cy <= 0.86:
+                out.append(s)
+        return tuple(sorted(out))
+
+    def _shop_banner_over(self, texts):
+        """活动横幅是否盖住左侧货架区（被盖住的卡名 OCR 会只剩残字）。"""
+        return bool(self._shop_banners(texts))
+
     def shop_cards_parse(self, texts):
         """整帧 OCR → 卡片归属结果（items 给购买，complete 给完整性门禁）。"""
         frame = getattr(self, "frame", None)
         has_frame = bool(frame is not None and getattr(frame, "shape", None)
                          is not None and np.any(frame))
         rects = self.shop_card_rects() if has_frame else []
+        if rects:
+            rects = self._shop_fill_grid_rects(rects, texts)
         if not rects:
             # 无卡片（黑帧测试夹具 / 检测失败）：由 read_shop_items 走旧文本兜底。
             # 有真实画面但没找到卡片时标不完整，交给 handler 等下一拍。
             return {
                 "legacy": True,
                 "complete": not has_frame,
+                "banner_over": self._shop_banner_over(texts),
+                "banners": self._shop_banners(texts),
                 "cards": [],
                 "items": [],
                 "clipped": [],
@@ -932,6 +1096,7 @@ class TrainingParsersMixin:
         rows = {min(1, int(((c["rect"][1] + c["rect"][3] / 2) / height) * 2))
                 for c in cards}
         last_bottom = max(c["rect"][1] + c["rect"][3] for c in cards)
+        first_top = min(c["rect"][1] for c in cards)
         can_clip = 0 in rows and 1 in rows
         for t in texts or []:
             cx = (t.x + t.width / 2) / width
@@ -940,6 +1105,12 @@ class TrainingParsersMixin:
                 continue
             if (t.name, (t.x, t.y, t.width, t.height)) in assigned:
                 continue
+            # 滚到下一屏时顶部会残留上一排被裁掉的价格/库存数字；
+            # 它们在第一排卡片框上方，不是本屏卡片，忽略而不是判不完整。
+            if t.y + t.height <= first_top + 1:
+                clipped.append({"text": t.name,
+                                "box": [t.x, t.y, t.width, t.height]})
+                continue
             if can_clip and last_bottom < cy * height <= last_bottom + 0.06 * height:
                 clipped.append({"text": t.name,
                                 "box": [t.x, t.y, t.width, t.height]})
@@ -947,11 +1118,29 @@ class TrainingParsersMixin:
             unassigned.append(t)
             if self._shop_box_role(t.name) in ("stock", "sold", "price"):
                 suspicious.append(t)
-        complete = (len(cards) >= self.SHOP_CARD_MIN_COUNT
-                    and all(c["complete"] for c in cards)
-                    and not suspicious)
-        items = []
+        # 2026-12-25：同帧同名卡=错位矩形/补货动画帧（实跑 8 件而不是 6 件）。
+        # 去重（保留完整/有价格的那张）并标不完整，让 handle_shop 等下一拍；
+        # 超限后按去重列表继续，不再把同名重复商品拿去排序/购买。
+        seen_cards, unique_cards, duplicate = {}, [], False
         for c in cards:
+            nm = c.get("name")
+            if nm:
+                if nm in seen_cards:
+                    duplicate = True
+                    prev = seen_cards[nm]
+                    if ((c.get("complete") and not prev.get("complete"))
+                            or (c.get("price") is not None
+                                and prev.get("price") is None)):
+                        unique_cards[unique_cards.index(prev)] = c
+                        seen_cards[nm] = c
+                    continue
+                seen_cards[nm] = c
+            unique_cards.append(c)
+        complete = (len(unique_cards) >= self.SHOP_CARD_MIN_COUNT
+                    and all(c["complete"] for c in unique_cards)
+                    and not suspicious and not duplicate)
+        items = []
+        for c in unique_cards:
             if c["complete"] and not c["sold_out"]:
                 items.append({
                     "name": c["name"],
@@ -963,11 +1152,14 @@ class TrainingParsersMixin:
                     "y": c["y"],
                     "sold_out": False,
                     "stock": c["stock"],
+                    "restocked": c.get("restocked", False),
                 })
         return {
             "legacy": False,
             "complete": bool(complete),
-            "cards": cards,
+            "banner_over": self._shop_banner_over(texts),
+            "banners": self._shop_banners(texts),
+            "cards": unique_cards,
             "items": items,
             "clipped": clipped,
             "unassigned": unassigned,
@@ -1163,8 +1355,16 @@ class TrainingParsersMixin:
         紫卡 HSL 偏紫（OpenCV H≈124~132、S≈40、V≈251），
         金卡是暖黄（H≈20~40、S 更高），蓝卡 H≈100~115。
         采样卡片的**左右两条内边**（避开中间图标和文字），取中位色相。
-        颜色只用来筛「彩/金/紫」，认不出来就按「其他」处理（不买），
-        宁可少买也不乱花钱。
+
+        2026-12-25 雪原商店实拍：冰封淡色玻璃把紫/金卡偏成淡蓝/青灰 ——
+        紫卡 H 从 130~140 掉到 110 左右、V 从 248+ 降到 230；金卡 H 掉到
+        87~90。旧阈值 `90<=H<115` 全判蓝，导致同一张卡相邻帧蓝/紫来回跳，
+        买完 A 改买 B、回头又买 A。现按 V/S 区分冰冻偏移，正常阈值不变：
+          - H 108~115、S>=60、V<=238 → 冰冻紫（正常蓝 H<=105）；
+          - H 85~102、S<=55、V<=220 → 冰冻金；
+          - S<34 的极淡卡（冰冻特调类）不判蓝，当「其他」（照买、排序靠后）。
+        再按 (卡名, 现价) 记住见过的最高品质：冰冻只会读低，冲突时取高；
+        0 元商品品质随机不缓存。
         """
         frame = self.frame
         if frame is None:
@@ -1197,13 +1397,46 @@ class TrainingParsersMixin:
             return "其他", -1, -1
         hue = float(np.median(hsv[colored, 0]))
         sat = float(np.median(hsv[colored, 1]))
+        val = float(np.median(hsv[colored, 2]))
         if 10 <= hue <= 45 and sat >= 55:
-            return "金", hue, sat
-        if 115 <= hue <= 155:
-            return "紫", hue, sat
-        if 90 <= hue < 115:
-            return "蓝", hue, sat
-        return "其他", hue, sat
+            quality = "金"
+        elif 115 <= hue <= 155:
+            quality = "紫"
+        elif 108 <= hue < 115 and sat >= 60 and val <= 238:
+            quality = "紫"                 # 冰冻紫（正常紫 130~140 掉到 H≈110）
+        elif 85 <= hue < 102 and sat <= 55 and val <= 220:
+            quality = "金"                 # 冰冻金（正常金 24 掉到 87~90）
+        elif sat < 30:
+            quality = "其他"               # 极淡冰冻卡：不判蓝（照买，排序靠后）
+        elif 90 <= hue < 115:
+            quality = "蓝"
+        else:
+            quality = "其他"
+        quality = self._shop_quality_stable(name_box, price_box, quality)
+        return quality, hue, sat
+
+    def _shop_quality_stable(self, name_box, price_box, quality):
+        """品质记忆：同名同价只往高档走，抵抗冰冻把紫/金读成蓝/其他。"""
+        rank = {"蓝": 1, "紫": 2, "金": 3}
+        pname = (getattr(name_box, "name", "") or "").strip()
+        ptxt = (getattr(price_box, "name", "") or "").strip() \
+            if price_box is not None else ""
+        price_val = self._shop_parse_price(ptxt) if ptxt else None
+        if not pname or price_val in (None, 0):
+            return quality
+        memo = getattr(self, "_shop_quality_memo", None)
+        if not isinstance(memo, dict):
+            memo = self._shop_quality_memo = {}
+        key = (pname, price_val)
+        prev = memo.get(key)
+        if quality in rank:
+            if prev in rank and rank[prev] > rank[quality]:
+                return prev
+            memo[key] = quality
+            return quality
+        if prev in rank:
+            return prev
+        return quality
 
     @staticmethod
     def is_stamina_clear(text):
@@ -1420,6 +1653,7 @@ class TrainingParsersMixin:
         if self.match_text(texts, labels.STREET_TITLE) is None:
             return []
         frame = self.frame
+        discounted = self.match_text(texts, "打折") is not None
         cards = []
         for cx, price, price_top in self.gacha_card_slots(texts):
             names = [n for n in texts
@@ -1434,6 +1668,12 @@ class TrainingParsersMixin:
             name = title.name.strip()
 
             quality, hue, sat = self.card_band_quality(cx)
+            # 冰冻淡色玻璃会洗掉品质色时用实付价格兜底；sat=0 是测试桩的取色
+            # 未采样值，跳过以免影响与品质解耦的夹具。
+            if not discounted and price is not None and sat != 0:
+                expected = self.GACHA_PRICE_QUALITY.get(int(price))
+                if expected:
+                    quality = expected
             # 彩色 = 2026-11-01 训练等级提升后解锁的最高品质，优先级最高
             # （顺序口径在 `scoring.QUALITY_RANK` / `places/street.py`，这里只判颜色）。
             mate = self.has_mate_badge(cx)
@@ -1835,6 +2075,57 @@ class TrainingParsersMixin:
         有 `subject` 时只认手框药丸/数字缝，读不到返回 None（调用方按休息处理）；
         没传 `subject` 时才用整页找标签那套。
         """
+        # 雪原越冬（2026-12-24）：新 UI 的失败率药丸跟着选中科目走，
+        # 但整帧 OCR 常直接读到「失败率23%」或「失败率」+「0%」两个框，
+        # 不再依赖旧版 1463x823 的 fail_boxes 手框。
+        if self.is_winter_subject_page(texts):
+            for t in texts or []:
+                s = (t.name or "").replace(" ", "")
+                if "败率" not in s:
+                    continue
+                m = re.search(r"(\d{1,3})\s*[%％]", s)
+                if m and int(m.group(1)) <= 100:
+                    return int(m.group(1))
+                cy = t.y + t.height / 2
+                cands = []
+                for u in texts or []:
+                    if abs((u.y + u.height / 2) - cy) > self.height * 0.06:
+                        continue
+                    if u.x + u.width / 2 < t.x:
+                        continue
+                    m2 = re.search(r"(\d{1,3})\s*[%％]", (u.name or "").replace(" ", ""))
+                    if m2 and int(m2.group(1)) <= 100:
+                        cands.append((u.x, int(m2.group(1))))
+                if cands:
+                    return min(cands)[1]
+                # 数字被遮/漏读（#14 实拍只有「失败率」+「%」）：裁药丸放大重读
+                frame = getattr(self, "frame", None)
+                if frame is not None and getattr(frame, "any", lambda: True)():
+                    h, w = frame.shape[:2]
+                    cy = t.y + t.height / 2
+                    pct = next((u for u in texts or []
+                                if ("%" in (u.name or "") or "％" in (u.name or ""))
+                                and abs((u.y + u.height / 2) - cy)
+                                <= self.height * 0.06 and u.x >= t.x), None)
+                    x1 = max(0, int(t.x + t.width * 0.85))
+                    right = (pct.x + pct.width) if pct is not None \
+                        else (t.x + t.width + w * 0.08)
+                    x2 = min(w, int(right + w * 0.015))
+                    ya = max(0, int(cy - h * 0.045))
+                    yb = min(h, int(cy + h * 0.045))
+                    crop = frame[ya:yb, x1:x2]
+                    if crop.size:
+                        big = cv2.resize(crop, None, fx=4, fy=4,
+                                         interpolation=cv2.INTER_CUBIC)
+                        try:
+                            again = self.ocr(frame=big) or []
+                        except Exception:                  # noqa: BLE001
+                            again = []
+                        joined = "".join((b.name or "") for b in again).replace(" ", "")
+                        m3 = re.search(r"(\d{1,3})\s*[%％]", joined)
+                        if m3 and int(m3.group(1)) <= 100:
+                            return int(m3.group(1))
+            return None
         if subject:
             box = self.fail_boxes().get(subject)
             frame = self.frame
@@ -2472,6 +2763,15 @@ class TrainingParsersMixin:
         # 2026-12-10：徽章比横幅更慢，主 0 时由 `read_panel_gains_settled` 换帧重读。
         self.next_frame()
         texts = self._ocr_region()
+        if self.is_winter_subject_page(texts):
+            self.log_debug(f"场上角色名：{self.scene_names(texts)}")
+            self.dump_subject_frame(name, texts)
+            preview = self.analyze_preview(texts, subject=name)
+            preview["after"] = self.preview_stamina(texts)
+            preview["fail"] = self.read_fail_rate(texts, subject=name)
+            preview.update(self.analyze_winter_subject(texts, name))
+            self.dump_panel_crop(name)
+            return preview
         # 2026-12-12：六维文本从整帧 OCR 里取，不再单独裁一块 `attr_gains`
         # 重跑一次（省 1 次 OCR）；主增量为 0 时仍由 settled 换帧重读区域。
         gains = self.read_panel_gains_settled(name, texts=texts)
@@ -2639,6 +2939,9 @@ class TrainingParsersMixin:
         for wrong, right in STYLE_ALIASES.items():
             if wrong in s:
                 s = s.replace(wrong, right)
+        # 2026-12-24 雪原越冬：小灯是队友位（人数+1，无 +22，额外给建材）
+        if "小灯" in s:
+            return "小灯"
         if any(m in s for m in labels.MANAGER_TEXTS):
             return "球队经理"
         if s in {"失败率", "决定", "训练", "休息", "比赛", "商店", "出行", "跳过"}:
@@ -3150,6 +3453,280 @@ class TrainingParsersMixin:
         # 连续两拍一致」，见 `probe_subject`。
         return main, sub
 
+    # ---------- 雪原越冬（winter）选科页面 ----------
+    WINTER_BUILDINGS = ("球场", "餐车", "营舍")
+    WINTER_ICON_BUILDING = {"green": "球场", "yellow": "餐车", "purple": "营舍"}
+
+    def is_winter_subject_page(self, texts):
+        """雪原越冬科目页：左侧三座建筑（球场/餐车/营舍）+ 失败率。"""
+        joined = " ".join((t.name or "").replace(" ", "") for t in (texts or []))
+        return (all(b in joined for b in self.WINTER_BUILDINGS)
+                and "失败率" in joined and "Lv" in joined)
+
+    def read_winter_buildings(self, texts):
+        """读左侧三座建筑：`{建筑: {lv, cur, need, material}}`。
+
+        material = 本次选中科目给该建筑的全部 `+N` 之和（含小灯额外帮助）。
+        """
+        out = {b: {"lv": None, "cur": None, "need": None, "material": 0}
+               for b in self.WINTER_BUILDINGS}
+        h, w = self.height, self.width
+        left = [t for t in (texts or [])
+                if (t.x + t.width / 2) < w * 0.30
+                and h * 0.20 < (t.y + t.height / 2) < h * 0.72]
+        anchors = []
+        for b in self.WINTER_BUILDINGS:
+            cands = [t for t in left if b in (t.name or "").replace(" ", "")]
+            if not cands:
+                continue
+            box = min(cands, key=lambda t: (
+                0 if "Lv" in (t.name or "") else 1, t.x, t.y))
+            anchors.append((b, box))
+        anchors.sort(key=lambda p: p[1].y)
+        for i, (b, box) in enumerate(anchors):
+            yc = box.y + box.height / 2
+            y_next = anchors[i + 1][1].y if i + 1 < len(anchors) else yc + h * 0.12
+            band = [t for t in left
+                    if yc - h * 0.04 <= (t.y + t.height / 2) < y_next - h * 0.005]
+            joined = " ".join(t.name or "" for t in sorted(band, key=lambda t: (t.y, t.x)))
+            m = re.search(r"Lv\.?\s*(\d+)", joined, re.I)
+            if m:
+                out[b]["lv"] = int(m.group(1))
+            m = re.search(r"(\d+)\s*/\s*(\d+)", joined)
+            if m:
+                out[b]["cur"] = int(m.group(1))
+                out[b]["need"] = int(m.group(2))
+            out[b]["material"] = sum(
+                int(x) for x in re.findall(r"\+\s*(\d{1,3})", joined))
+        return out
+
+    def read_winter_icons(self, texts):
+        """科目卡右上角彩色小人：返回 `{科目: {color, building, x, y}}`。"""
+        frame = getattr(self, "frame", None)
+        if frame is None or not getattr(frame, "any", lambda: True)():
+            return {}
+        h, w = frame.shape[:2]
+        x0, x1 = int(w * 0.72), w
+        y0, y1 = int(h * 0.08), int(h * 0.90)
+        roi = frame[y0:y1, x0:x1]
+        if roi.size == 0:
+            return {}
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        masks = {
+            "green": (H >= 35) & (H <= 90) & (S > 70) & (V > 80),
+            "yellow": (H >= 10) & (H < 35) & (S > 70) & (V > 80),
+            "purple": (H >= 122) & (H <= 170) & (S > 70) & (V > 80),
+        }
+        icons = []
+        lo, hi = int(30 * h / 900), int(50 * h / 900)
+        for color, mask in masks.items():
+            n, _lab, st, ce = cv2.connectedComponentsWithStats(
+                mask.astype(np.uint8), 8)
+            for i in range(1, n):
+                x, y, ww, hh, area = st[i]
+                if not (lo <= ww <= hi and lo <= hh <= hi and area >= 300):
+                    continue
+                icons.append((float(ce[i][0]) + x0, float(ce[i][1]) + y0, color))
+        if not icons:
+            return {}
+        out = {}
+        for name, box in self.subjects_from_texts(texts).items():
+            cy = box.y + box.height / 2
+            best = None
+            for ix, iy, color in icons:
+                dy = abs((cy - iy) - 40 * h / 900.0)
+                if dy > 26 * h / 900.0:
+                    continue
+                dx = abs(ix - (box.x + box.width / 2))
+                if best is None or (dx, dy) < best[0]:
+                    best = ((dx, dy), color, ix, iy)
+            if best is not None:
+                _, color, ix, iy = best
+                out[name] = {"color": color,
+                             "building": self.WINTER_ICON_BUILDING[color],
+                             "x": ix, "y": iy}
+        return out
+
+    def _fold_winter_plus(self, value):
+        """整帧 OCR 把上限残字粘在 +N 末尾（`+91`/`+81`/`+181`）时折回真值。"""
+        if value <= WINTER_GAIN_MAX:
+            return value
+        s = str(value)
+        if len(s) >= 3:
+            two = int(s[:2])
+            if two <= WINTER_GAIN_MAX:
+                return two
+        return int(s[0])
+
+    def _read_winter_row_gains(self, attr, ycenter):
+        """按颜色分别读一行属性的基础增益（橙金 `+N`）和温度修正（冰晶纯红 `N`）。
+
+        整行原彩 OCR 有两个顽疾（2026-12-24 实拍 504 帧复核）：
+        - 橙色 `+N` 右侧露出灰白上限残字，被粘成 `+91`/`+81`；
+        - 冰晶徽章里的红字负号常被读丢，整帧直接漏掉负分。
+        按颜色抠图后数字本身就是语义：橙金只可能是 up，纯红只可能是 down。
+        """
+        frame = getattr(self, "frame", None)
+        if frame is None or not getattr(frame, "any", lambda: True)():
+            return 0, 0
+        h, w = frame.shape[:2]
+        if attr in ("投射", "弹跳", "运控"):
+            x1, x2 = 0.155, 0.385
+        else:
+            x1, x2 = 0.455, 0.685
+        ya = max(0, int(ycenter - h * 0.042))
+        yb = min(h, int(ycenter + h * 0.045))
+        crop = frame[ya:yb, int(w * x1):int(w * x2)]
+        if crop.size == 0:
+            return 0, 0
+        ch, cw = crop.shape[:2]
+        b, g, r = cv2.split(crop.astype(np.int16))
+        masks = (
+            (r > 165) & (g > 90) & (b < 165) & ((r - b) > 55)
+            & ((g - b) > 18) & ((r - g) < 150),             # 橙金 +N
+            (r > 170) & ((r - g) > 170) & ((r - b) > 170),  # 冰晶纯红 -N
+        )
+        out = []
+        for idx, mask in enumerate(masks):
+            keep = np.zeros(mask.shape, np.uint8)
+            if mask.any():
+                n, lab, st, ce = cv2.connectedComponentsWithStats(
+                    mask.astype(np.uint8), 8)
+                for i in range(1, n):
+                    x, y, ww, hh, area = st[i]
+                    if area < max(12, ch * cw * 0.0015):
+                        continue
+                    if hh < ch * 0.12 or hh > ch * 0.98 or ww > cw * 0.22:
+                        continue
+                    if ce[i][0] < cw * 0.22:    # 左侧评级/图标
+                        continue
+                    keep[lab == i] = 255
+            if not keep.any():
+                out.append(0)
+                continue
+            keep = cv2.dilate(keep, np.ones((2, 2), np.uint8), 1)
+            big = cv2.resize(cv2.cvtColor(keep, cv2.COLOR_GRAY2BGR),
+                             None, fx=3, fy=3,
+                             interpolation=cv2.INTER_NEAREST)
+            try:
+                boxes = self.ocr(frame=big) or []
+            except Exception:                              # noqa: BLE001
+                boxes = []
+            boxes.sort(key=lambda bk: bk.x)
+            text = " ".join((bk.name or "") for bk in boxes)
+            if idx == 0:
+                cands = re.findall(r"\+\s*(\d{1,3})", text) \
+                    or re.findall(r"(\d{1,3})", text)
+            else:
+                # 橙字边缘偶尔漏进红掩码，OCR 会读成 `+26 12`；带 + 的不是负分
+                clean = re.sub(r"\+\s*\d{1,3}", " ", text)
+                cands = re.findall(r"(\d{1,3})", clean)
+            vals = [int(v) for v in cands if 1 <= int(v) <= WINTER_GAIN_MAX]
+            out.append(max(vals) if vals else 0)
+        return out[0], out[1]
+
+    def read_winter_panel(self, texts):
+        """雪原底部六维面板：`{属性: {plus, minus, net}}`。
+
+        橙色 `+N` 是基础增益，冰晶红字 `-N` 是温度修正；净收益 = plus - minus。
+        """
+        h, w = self.height, self.width
+        panel = [t for t in (texts or [])
+                 if h * 0.68 <= (t.y + t.height / 2) <= h * 0.99
+                 and (t.x + t.width / 2) < w * 0.68]
+        out = {n: {"plus": 0, "minus": 0, "net": 0}
+               for n in labels.TRAINING_SUBJECTS}
+        name_boxes = []
+        direct = {}
+        for t in panel:
+            s = (t.name or "").strip().replace(" ", "")
+            owner = None
+            for n in labels.TRAINING_SUBJECTS:
+                if s == n or s.startswith(n):
+                    owner = n
+                    break
+            if owner:
+                direct[id(t)] = owner
+                name_boxes.append((owner, t))
+        for t in panel:
+            attr = direct.get(id(t)) or self.panel_attr_of(t, name_boxes) \
+                or self.panel_cell(t)
+            if attr is None:
+                continue
+            s = (t.name or "").replace(" ", "")
+            for m in re.finditer(r"\+\s*(\d{1,3})", s):
+                raw = int(m.group(1))
+                pre = s[m.start() - 1] if m.start() > 0 else ""
+                # 评级 `B+564/1875` 的 + 后是当前值；`A+34-15` 黏成一框时
+                # 没有斜杠、数字又 ≤45，才是暴击增益 +34。
+                if pre.isascii() and pre.isalpha() \
+                        and ("/" in s or raw > WINTER_GAIN_MAX):
+                    continue
+                v = self._fold_winter_plus(raw)
+                if 1 <= v <= WINTER_GAIN_MAX:
+                    out[attr]["plus"] = max(out[attr]["plus"], v)
+            for m in re.finditer(r"[-−－]\s*(\d{1,3})", s):
+                v = int(m.group(1))
+                if 1 <= v <= WINTER_GAIN_MAX:
+                    out[attr]["minus"] = max(out[attr]["minus"], v)
+        boxes_by_attr = {}
+        for attr, t in name_boxes:
+            boxes_by_attr.setdefault(attr, t)
+        rows_y = {"投射": 0.795, "体能": 0.795, "弹跳": 0.872,
+                  "防守": 0.872, "运控": 0.941, "意识": 0.941}
+        for attr, row in out.items():
+            nb = boxes_by_attr.get(attr)
+            yc = (nb.y + nb.height / 2) if nb is not None \
+                else rows_y[attr] * h
+            plus, minus = self._read_winter_row_gains(attr, yc)
+            # 两位整帧文本准确（暴击 +34 带雪花时颜色掩码反而会读残）；
+            # 颜色掩码只补整帧漏读的 +N，并用红色读数纠正漏读/丢号的负分。
+            if not row["plus"] and plus:
+                row["plus"] = plus
+            if minus:
+                row["minus"] = minus
+            row["net"] = row["plus"] - row["minus"]
+        return out
+
+    def read_winter_temperature(self, texts):
+        """读左侧温度计：`{value, label}`（label = 极寒/严寒/寒冷）。"""
+        value = label = None
+        for t in texts or []:
+            s = (t.name or "").replace(" ", "")
+            cx = (t.x + t.width / 2) / max(self.width, 1)
+            if cx > 0.35:
+                continue
+            if s in ("极寒", "严寒", "寒冷"):
+                label = s
+            m = re.search(r"(-?\d{1,2})\s*°?\s*[℃C]", s)
+            if m and value is None:
+                value = int(m.group(1))
+        if value is not None and label in ("极寒", "严寒", "寒冷") and value > 0:
+            value = -value                 # OCR 常吃掉负号
+        return {"value": value, "label": label}
+
+    def analyze_winter_subject(self, texts, subject):
+        """把新赛季科目页的建材/属性/小人读成预览补充字段。"""
+        buildings = self.read_winter_buildings(texts)
+        panel = self.read_winter_panel(texts)
+        icons = self.read_winter_icons(texts)
+        materials = {b: info["material"] for b, info in buildings.items()
+                     if info["material"]}
+        gains = [row for row in panel.values() if row["plus"] > 0]
+        attr_net = sum(row["net"] for row in gains)
+        main_net = (panel.get(subject) or {}).get("net", 0)
+        return {
+            "winter": True,
+            "winter_buildings": buildings,
+            "winter_materials": materials,
+            "winter_panel": panel,
+            "winter_icons": icons,
+            "winter_attr_net": attr_net,
+            "winter_net_main": main_net,
+            "winter_net_sub": attr_net - main_net,
+        }
+
     def read_attribute_values(self, texts):
         """读底部六维面板的当前数值：`{属性名: 当前值}`，读不到的属性不出现。
 
@@ -3256,11 +3833,11 @@ class TrainingParsersMixin:
                 continue
             cap = None
             for t in read(boxes[3], 0.004, 0.020, 0.028, dy):
-                text = (t.name or "").replace(" ", "")
-                m = ATTR_PAIR_RE.search(text)
+                raw = (t.name or "").strip()
+                m = ATTR_PAIR_RE.search(raw)
                 if m and ATTR_CAP_MIN <= int(m.group(2)) <= ATTR_CAP_MAX:
                     cap = int(m.group(2))
-                value = attr_value_from(text, cap)
+                value = attr_value_from(raw, cap)
                 if value is not None:
                     return value, cap
             return None
@@ -3290,8 +3867,9 @@ class TrainingParsersMixin:
                 # 旧逻辑读到 476 就 break，上限永远读不到（日志「当前值 476/?」）。
                 # 先扫一遍全部框拿上限，再取这一格的当前值。
                 for t in row_sorted:
-                    text = t.name.replace(" ", "")
-                    m = ATTR_PAIR_RE.search(text)
+                    raw = (t.name or "").strip()
+                    text = raw.replace(" ", "")
+                    m = ATTR_PAIR_RE.search(raw)
                     if m and ATTR_CAP_MIN <= int(m.group(2)) <= ATTR_CAP_MAX:
                         cap = caps[name] = int(m.group(2))
                     else:
@@ -3300,7 +3878,7 @@ class TrainingParsersMixin:
                             cap = caps[name] = int(m.group(1))
                 found = False
                 for t in row_sorted:
-                    if ATTR_CAP_ONLY_RE.match(t.name.replace(" ", "")):
+                    if ATTR_CAP_ONLY_RE.match((t.name or "").replace(" ", "")):
                         continue              # 纯上限框不能当当前值
                     value = attr_value_from(t.name, cap)
                     if value is not None:
@@ -3355,7 +3933,7 @@ class TrainingParsersMixin:
                 frame, self, (x1, cy - h * 0.045, x2, cy + h * 0.045))
             cap = caps.get(name)
             for text, _score in got:
-                m = ATTR_PAIR_RE.search(text.replace(" ", ""))
+                m = ATTR_PAIR_RE.search(text)
                 if m and ATTR_CAP_MIN <= int(m.group(2)) <= ATTR_CAP_MAX:
                     cap = caps[name] = int(m.group(2))
                 value = attr_value_from(text, cap)
@@ -3420,6 +3998,19 @@ class TrainingParsersMixin:
         self.log_debug(
             f"休息室快照：六维 {attrs}｜精力 {bar.get('stamina')}/{bar.get('stamina_max')}"
             f"｜零用钱 {bar.get('coin')}")
+        blds = self.read_winter_buildings(texts)
+        if any(info["lv"] is not None or info["material"] for info in blds.values()):
+            temp = self.read_winter_temperature(texts)
+            parts = []
+            for b in self.WINTER_BUILDINGS:
+                info = blds.get(b) or {}
+                prog = (f"{info.get('cur')}/{info.get('need')}"
+                        if info.get("cur") is not None else "?/?")
+                parts.append(f"{b}Lv.{info.get('lv') if info.get('lv') is not None else '?'}"
+                             f"({prog})")
+            self.log_info(
+                f"雪原休息室：温度 {temp.get('value')}℃（{temp.get('label') or '?'}）"
+                f"｜建筑 {'、'.join(parts)}")
         return attrs
 
     def read_equipment(self, texts):

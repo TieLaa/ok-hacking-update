@@ -47,7 +47,8 @@ from src.tasks.training.constants import (LATE_SHOP_FROM_WEEK,
                                           SHOP_NEVER_BUY,
                                           SHOP_SEASON_WEEKS,
                                           SHOP_STAMINA_ITEMS,
-                                          SHOP_STAMINA_UNKNOWN_ASSUME)
+                                          SHOP_STAMINA_UNKNOWN_ASSUME,
+                                          STAMINA_RECOVER_GAP_MIN)
 from src.tasks.training.strategy import styles
 from typing import NamedTuple
 
@@ -87,7 +88,8 @@ PLACE = "商店"
 # 1463x823 框 (1344,120,26,27)、1920x1080 (1749,143,72,67)、1548x871 (1412,115,54,51)。
 # 旧值 (0.94, 0.11) 是 y=0.11 的错位值（2026-12-10 用户反馈「点高了」）：
 # 823 高时点 (1375,90)，真 X 在 (1357,133)，高了 43px。
-EXIT_COORDS = (0.929, 0.162)
+# 实测新版雪原商店 X 墨迹中心 (1489,146)/1600x900（2026-12-24）
+EXIT_COORDS = (0.931, 0.162)
 
 
 class ShopPlace:
@@ -242,6 +244,10 @@ class ShopPlace:
         """读出商品列表（`read_shop_items` 的封装）。"""
         return self.read_shop_items(texts)
 
+    # 2026-12-24 用户口径（2026-12-25 澄清）：购买恢复精力商品要有门槛——
+    # 精力缺口必须 >60 才买；没有「当前精力 <60」这条绝对值条件。
+    SHOP_STAMINA_GAP_MIN = STAMINA_RECOVER_GAP_MIN
+
     def shop_stamina_gate(self, item, stamina, stamina_max):
         """这件恢复精力商品过不过三类门槛？返回拒因字符串，None = 能买。
 
@@ -250,6 +256,8 @@ class ShopPlace:
           ① 立刻恢复 N：当前 + N > 上限 → 溢出，拒买
           ② 全部恢复：上限 − 当前 ≤ 100 → 缺口太小，拒买
           ③ 接下来几日恢复：当前 / 上限 ≥ 1/2 → 精力还够，拒买
+        2026-12-24 用户口径（2026-12-25 澄清）：以上恢复精力商品还要过缺口
+        门槛——精力缺口 ≤60 一律拒买（缺口 >60 才买）；不设当前精力绝对值门槛。
         登记表里恢复量是 None（还没采集到）→ 按 `SHOP_STAMINA_UNKNOWN_ASSUME`
         保守估算（2026-11-12：满精力照买过一瓶酸奶+，溢出 100 点）；
         读不到精力/上限 → 不拦（同「周数读不到不过滤」口径，OCR 抖一帧不罢工）。
@@ -290,10 +298,16 @@ class ShopPlace:
                 note = "，恢复量未登记按 %d 估" % amount if assumed else ""
                 return (f"立刻 {amount} 会溢出"
                         f"（{stamina}+{amount}>{stamina_max}{note}）")
+            if room <= self.SHOP_STAMINA_GAP_MIN:
+                return (f"精力缺口 {room} ≤ {self.SHOP_STAMINA_GAP_MIN}"
+                        f"（{stamina}/{stamina_max}）")
             return None
         if kind == "daily":
             if stamina / stamina_max >= 0.5:
                 return f"精力 {stamina}/{stamina_max} ≥ 一半"
+            if room <= self.SHOP_STAMINA_GAP_MIN:
+                return (f"精力缺口 {room} ≤ {self.SHOP_STAMINA_GAP_MIN}"
+                        f"（{stamina}/{stamina_max}）")
             return None
         return None
 
@@ -625,12 +639,14 @@ class ShopPlace:
             if early_attr:
                 items = [
                     i for i in items
-                    if self.item_category(i) != "attribute"
+                    if i["price"] == 0
+                    or self.item_category(i) != "attribute"
                     or i.get("detail_category") == "attribute"
                     or self.shop_known(i["name"])]
             else:
                 items = [i for i in items
-                         if self.item_category(i) != "attribute"]
+                         if i["price"] == 0
+                         or self.item_category(i) != "attribute"]
         # 2026-11-17 用户口径：第 7 周**周六起**不再留 120 —— 最后一次出行就在周六，
         # 留着也买不到下一张「笔记继承/球员位置」，反而挡住当天的金/彩卡。
         late_no_reserve = week == SHOP_SEASON_WEEKS and day in ("六", "日")
@@ -656,7 +672,8 @@ class ShopPlace:
         if not final_match and self.shop_day_kind() in (
                 self.SHOP_DAY_MATCH, self.SHOP_DAY_WEEKEND):
             items = [i for i in items
-                     if self.item_category(i) not in SHOP_TRAINING_TIMED_CATS]
+                     if i["price"] == 0
+                     or self.item_category(i) not in SHOP_TRAINING_TIMED_CATS]
             if not items:
                 return None, "今天不是训练日：不买训练限时增益，关店"
 
@@ -669,11 +686,14 @@ class ShopPlace:
         if not early_attr and not final_match:
             if self.style == "训练流":
                 items = [i for i in items
-                         if self.item_category(i) in ("stamina",
+                         if i["price"] == 0
+                         or self.item_category(i) in ("stamina",
                                                       "equipment_boost")
                          or self._is_style_exclusive(i["name"])]
             else:
-                items = [i for i in items if self.item_category(i) == "stamina"]
+                items = [i for i in items
+                         if i["price"] == 0
+                         or self.item_category(i) == "stamina"]
             if not items:
                 return None, "最后一天前只买现金/精力/训练专属，关店"
 
@@ -712,19 +732,20 @@ class ShopPlace:
                               f"要留 {floor} 给扭蛋）")
             return None, "没有买得起的商品了"
 
-        # 时限商品：剩余训练日不够就不买
+        # 时限商品：剩余训练日不够就不买（0 元免费商品除外）
         days_left = self.training_days_left()
         if days_left is not None:
             affordable = [
                 i for i in affordable
-                if days_left >= SHOP_MIN_DAYS_LEFT.get(
+                if i["price"] == 0
+                or days_left >= SHOP_MIN_DAYS_LEFT.get(
                     self.item_category(i), 0)]
 
-        # 颜色：牛奶/精力不筛；其余（含训练专属教程/指导书/教科书）蓝/白不买，
-        # 最后一天蓝买白不买；取色失败（其他）照买 —— **不要求名字已登记**。
+        # 颜色：牛奶/精力/本流派专属商品不筛；其余（含属性、教程/指导书/教科书）
+        # 蓝/白不买，最后一天蓝买白不买；取色失败（其他）照买 —— **不要求名字已登记**。
         #
         # 2026-11-12 用户口径（品质没认出来时）：**只挡明确的蓝/白**。
-        #   - 牛奶/精力不按颜色筛（功能性商品，优先级本来就在品质之前）；
+        #   - 牛奶/精力/本流派专属不按颜色筛（2026-12-24：流派专属不限颜色）；
         #   - 其余只要不是明确读到「蓝/白」就参与购买 —— **不再要求名字已登记**。
         #     未登记的新商品、彩卡本来就可能取色失败（实跑「器材指导教程+」
         #     一帧判其他、一帧判金；选中的黄框会污染采样，见
@@ -734,7 +755,8 @@ class ShopPlace:
         for i in affordable:
             cat = self.item_category(i)
             quality = i.get("quality")
-            if i["price"] == 0 or cat in ("milk", "stamina"):
+            if (i["price"] == 0 or cat in ("milk", "stamina")
+                    or self._is_style_exclusive(i["name"])):
                 premium.append(i)
             elif final_match and quality != "白":
                 premium.append(i)
@@ -743,6 +765,29 @@ class ShopPlace:
         if not premium:
             return None, "只剩蓝/白商品了（默认不买蓝色）"
         affordable = premium
+
+        # 流派独占商品：价格 > 0 才看 catalog exclusive（非本流派跳过）；
+        # 0 元商品不是负收益，其他流派的专属免费商品也照买。
+        eligible = []
+        for i in affordable:
+            if i["price"] != 0:
+                cat = self.item_category(i)
+                item = codex.lookup(i["name"])
+                if item is not None and item.get("source") == "shop":
+                    if (item.get("exclusive")
+                            and self.style not in (item.get("styles") or [])):
+                        continue
+                elif cat == "training" and self.style != "训练流":
+                    continue
+            eligible.append(i)
+        affordable = eligible
+        if not affordable:
+            return None, "当前流派不买这些商品"
+        # 0 元免费商品（非现金）不花零用钱，优先于付费商品拿；
+        # 常客福利的「神秘补给箱」靠这里排到最前。
+        free_items = [i for i in affordable if i["price"] == 0]
+        if free_items:
+            affordable = free_items
 
         # 2026-12-17 排序档位：
         #   精力 0 → 牛奶 1 → 同心护符 2 → 教程/指导书 3 → 教科书 4 →
@@ -755,14 +800,6 @@ class ShopPlace:
         caps = caps or {}
         for i in affordable:
             cat = self.item_category(i)
-            # 流派独占商品：catalog exclusive 为准（非本流派跳过）。
-            item = codex.lookup(i["name"])
-            if item is not None and item.get("source") == "shop":
-                if (item.get("exclusive")
-                        and self.style not in (item.get("styles") or [])):
-                    continue
-            elif cat == "training" and self.style != "训练流":
-                continue
             slot = self.shop_slot(i["name"], cat)
             exclusive = self._is_style_exclusive(i["name"])
             if cat == "stamina":
@@ -806,7 +843,8 @@ class ShopPlace:
                 else:
                     attr_sub = 3
                 cur, cap = attrs.get(target), caps.get(target)
-                if (target and target not in ("ALL", "PREFERRED")
+                if (i["price"] != 0
+                        and target and target not in ("ALL", "PREFERRED")
                         and cur is not None and cap is not None):
                     if cap - cur < gap_limit:
                         continue

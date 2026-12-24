@@ -359,7 +359,7 @@ def _is_training_hub(task, texts):
     按钮上的彩框只是「里面有彩框科目」，不参与识别。
     """
     action = task.texts_in_region(texts, "main_action")
-    if task.match_text(action, ("VS", "比赛", "训练")) is not None:
+    if task.match_text(action, ("VS", "比赛", "训练", "迎战")) is not None:
         return True
     top = task.texts_in_region(texts, "extra_train")
     return task.exact_text(top, ("训练",)) is not None
@@ -908,6 +908,11 @@ def _is_story_arrow(task, texts):
     if task.match_text(texts, "商店") is not None:
         return False
     if task.match_text(texts, "训练剧本") is not None:
+        return False
+    # 雪原越冬合训导览页：底部也有长说明文字，「下一步」的白字还会落进
+    # story_arrow 采样区，误判成剧情页后会连点空白。交给 handle_winter_static。
+    if (task.match_text(texts, ("雪原越冬合训", "越终合训", "越冬合训")) is not None
+            and task.match_text(texts, labels.BUTTONS["next"]) is not None):
         return False
     # 2026-12-08 实拍：剧本事件「球星卡生效 / 训练等级提升 /
     # 运控训练的等级增加至2」——台词带数字且不足 12 字，下面的长台词判据
