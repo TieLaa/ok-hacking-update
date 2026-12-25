@@ -37,7 +37,7 @@ try:
 except ImportError:
     pass
 
-version = "0.3.14"
+version = "0.3.15"
 #不需要修改version, Github Action打包会自动修改
 
 gui_config = {
