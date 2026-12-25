@@ -432,8 +432,11 @@ def _is_park_detail(task, texts):
     """公园详情页（选了某个项目后）：「前往划船 / 前往野餐」。
 
     和 `park`（公园首页）分开 —— 详情页上才有「前往XX」。
+    冬季雪原选项改名后同样平行替换（前往雾湖泛舟 / 前往雪见便当 / 前往后山鹿道）。
     """
-    return task.match_text(texts, ("前往划船", "前往野餐", "前往散步")) is not None
+    names = tuple(f"前往{x}"
+                  for x in labels.PARK_OPTIONS + tuple(labels.PARK_OPTION_ALIASES))
+    return task.match_text(texts, names) is not None
 
 
 def _is_game_title(task, texts):
@@ -798,6 +801,8 @@ def _is_event_choice(task, texts):
     # （扭蛋/游戏厅卡面也有「能力详情」，但都没有这一行）。
     if task.match_text(texts, "上新时间") is not None:
         return False
+    if _is_shop(task, texts):
+        return False
     return True
 
 
@@ -862,24 +867,39 @@ def _is_park(task, texts):
 
     必须**整框**：事件正文里的「在公园打街球」（2026-11-13 事故）
     会命中包含匹配；整框 + 短标签才不会。
+    冬季「湖边步道」页的选项是平行改名（后山鹿道/雾湖泛舟/雪见便当），
+    标题整句「在湖边步道干点什么好呢?」靠子串命中（短标题 ≤25 字）。
     """
     if task.match_text(texts, "出行") is not None:
         return False
     if len(_short_place_names(texts)) >= 2:
         return False
-    for name in labels.PARK_TITLE:
-        if task.exact_text(texts, (name,)) is not None:
+    names = labels.PARK_TITLE + (labels.PARK_OPTION_DISPLAY.get("野餐"),)
+    for name in names:
+        if name and task.exact_text(texts, (name,)) is not None:
             return True
-    return False
+    return any("干点什么好呢" in (t.name or "")
+               and len((t.name or "").strip()) <= 25 for t in texts)
 
 
 def _is_shop(task, texts):
-    """商店内页：有「商店」且有「上新时间 / 剩余 / 能力详情」之一。"""
-    if task.match_text(texts, "出行") is not None:
+    """商店内页：有「商店」且有「上新时间 / 剩余 / 能力详情」之一。
+
+    商店内页以「商店」为关键（必须有）；「上新时间/剩余/能力详情」是辅助。
+    内页独有的「上新时间」优先于背景里的「出行」；没有它才用短词「出行」排除。
+    """
+    if task.match_text(texts, "干点什么好呢") is not None:
+        return False
+    if _is_park(task, texts):
         return False
     if task.match_text(texts, "商店") is None:
         return False
-    return task.match_text(texts, ("上新时间", "剩余", "能力详情")) is not None
+    if task.match_text(texts, "上新时间") is not None:
+        return True
+    if any("出行" in (t.name or "").strip()
+           and len((t.name or "").strip()) <= 6 for t in texts):
+        return False
+    return task.match_text(texts, ("剩余", "能力详情")) is not None
 
 
 def _is_result(task, texts):
