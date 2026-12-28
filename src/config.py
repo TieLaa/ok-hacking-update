@@ -79,7 +79,7 @@ def _do_start_with_capture_fix(self, *args, **kwargs):
 
 _DeviceManager.do_start = _do_start_with_capture_fix
 
-version = "0.3.17"
+version = "0.3.18"
 #不需要修改version, Github Action打包会自动修改
 
 gui_config = {
