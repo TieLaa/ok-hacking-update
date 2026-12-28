@@ -1975,6 +1975,59 @@ class TrainingParsersMixin:
                 return True
         return False
 
+    # ---------- 右下角两颗按钮的**精确文字判据**（2026-12-28）----------
+    # 全量 6170 帧实测：
+    #   主按钮格：训练 30 框 / 比赛 5 框 / 出行 80 框，中心全部落在
+    #     cx 0.8875~0.8910、cy 0.8583~0.8611，文字框 0.098~0.112（宽高同量级）；
+    #   第二格：休息 31 框，中心 cx 0.8847~0.8856、cy 0.6639~0.6644，
+    #     文字框 0.069~0.073 × 0.068~0.078（比主按钮小一圈，**不能共用字号门槛**）。
+    # 两格的事件互斥：没有一帧同时读到两种主按钮词；四种组合就是全部页面形态
+    # （出行+空=周末/雪原出行首页、训练+休息=训练日、比赛+空=比赛日、空+休息=弹窗挡住的残留）。
+    #
+    # 为什么不用 `main_action` / `extra_train` 那两块大区域：它们原本是**点击**用的
+    # 容错区域，识别借用后把 决定 / MAX / 确定 / 前往比赛 / 六维数字 全框了进来，
+    # 只能靠「包含匹配 + 一条条排除」打补丁（2026-12-27 加的两处临时守卫就是补丁）。
+    MAIN_BUTTON_WORDS = ("训练", "比赛", "VS", "迎战", "出行")
+    MAIN_BUTTON_MIN = 0.08          # 主按钮实测最小 0.098；「前往比赛」高只有 0.051
+    SECOND_BUTTON_WORDS = ("休息", "训练")   # 第二格平时是休息，百目鬼加训那天是训练
+    SECOND_BUTTON_MIN = 0.065       # 实测 0.068~0.078；弹窗标题「休息」只有 0.050~0.056
+
+    def button_in_slot(self, texts, region_name, words, min_size):
+        """读某个**固定格**里的整词按钮，读不到返回 None。
+
+        三条同时成立才认：① 文字框中心落在格子里 ② 整词等于白名单
+        ③ 宽、高都 >= `min_size`（相对画面）。多条候选取最靠下的那颗
+        （同一格里按钮贴着下沿，杂字一般在上面）。
+        """
+        slot = self.texts_in_region(texts, region_name)
+        cands = []
+        for t in slot:
+            if t.name.strip() not in words:
+                continue
+            if (t.width / self.width < min_size
+                    or t.height / self.height < min_size):
+                continue
+            cands.append(t)
+        if not cands:
+            return None
+        return max(cands, key=lambda t: t.y + t.height / 2)
+
+    def main_button_box(self, texts):
+        """右下角主按钮的文字框（训练/比赛/VS/迎战/出行），没有返回 None。
+
+        这是「今天是训练日 / 比赛日 / 周末出行」这个事实的**唯一来源**，
+        分类器（pages._is_training_hub / _is_go_out）和 handler 都读它。
+        注意它只管**主按钮身份**：野上泷周五那个额外「出行」按钮不在这一格
+        （实测周五 15 帧主按钮全是「训练」），那是 `find_go_out_button` 的活。
+        """
+        return self.button_in_slot(texts, "main_button",
+                                   self.MAIN_BUTTON_WORDS, self.MAIN_BUTTON_MIN)
+
+    def second_button_box(self, texts):
+        """第二格（休息 / 百目鬼加训那天的训练）的文字框，没有返回 None。"""
+        return self.button_in_slot(texts, "second_button",
+                                   self.SECOND_BUTTON_WORDS, self.SECOND_BUTTON_MIN)
+
     GO_OUT_WORD = "出行"
 
     def find_go_out_button(self, texts):
@@ -2751,7 +2804,7 @@ class TrainingParsersMixin:
                 variants.append((wrong, style))
         best, best_len, tie = None, 0, False
         for full, style in variants:
-            f = labels.norm_name(full)
+            f = labels.norm_name(full, aliases=False)
             if s == f:
                 return style
             if not (f.startswith(s) or s.startswith(f)):
@@ -2787,24 +2840,64 @@ class TrainingParsersMixin:
             ix > cx and (abs(iy - old_ui_y) < tol_old or abs(iy - cy) < tol_new)
             for ix, iy in icons)
 
-    def probe_subject(self, subject):
+    # 雪原科目页六行槽位（1600x900 实测 3101 帧 100% 固定顺序）：
+    # 科目 -> (未选中文字行 cy, 未选中文字左沿 x)。选中后该行标签左移约 95px。
+    WINTER_SLOT_POS = {
+        "投射": (197, 1381), "弹跳": (307, 1389), "防守": (419, 1385),
+        "体能": (528, 1374), "运控": (635, 1354), "意识": (748, 1322),
+    }
+
+    def _winter_subject_selected(self, texts, name):
+        """雪原科目页当前是否已选中 `name`（只用传入的 text，零额外 OCR）。
+
+        - 「决定」旁读出了明确选中科目：以它为准（不是 `name` 就是没切过去）；
+        - 「决定」没读出来：用左移兜底——该行出现比未选中基准左沿左移 ≥50px 的
+          中文标签框（不看认成哪两个字，兼容 `弾跳`/`防寺` 这类花字）。
+        """
+        cur = self.current_subject(texts)
+        if cur == name:
+            return True
+        if cur is not None:
+            return False
+        pos = self.WINTER_SLOT_POS.get(name)
+        if not pos:
+            return False
+        base_cy, base_x = pos
+        w, h = self.width or 1600, self.height or 900
+        ry = base_cy * h / 900.0
+        y_tol = 35 * h / 900.0
+        x_limit = (base_x - 50) * w / 1600.0
+        for t in texts or []:
+            s = (t.name or "").strip().replace(" ", "")
+            if not s or len(s) > 4 or s.isascii():
+                continue
+            if any(k in s for k in ("决定", "快定", "決定", "败率", "℃")):
+                continue
+            if abs((t.y + t.height / 2) - ry) <= y_tol \
+                    and 0.75 * w <= t.x <= x_limit and (t.x + t.width / 2) < 0.89 * w:
+                return True
+        return False
+
+    def probe_subject(self, subject, box=None, cached_icons=None, retry=False):
         """点开一个科目，返回预览信息：队友数 / 装备数 / 满经验数 / 彩虹边框。
 
-        `subject` = 科目名。点之前**用新帧定位**这一行：每点一科，列表会整体
-        上移，上一拍的坐标会点偏/点空 —— 点空时面板仍是上一个科目，这正是
-        「弹跳和运控读出同一组 31+12」的来源（用户 2026-11-16 实测：面板是
-        瞬间切换的，慢不了，所以只能是这一下没点中）。读不出这一行就返回
-        None，由调用方跳过，不拿旧坐标盲点。
+        `subject` = 科目名。非雪原页照旧点之前用新帧定位（列表会整体上移）；
+        雪原页六行槽位固定（3101 帧实测 100% 顺序不变），`handle_subject_select`
+        首拍已 OCR 定位过，第一轮直接传 `box` 复用（`retry=True` 回头补点时仍重新定位），
+        省掉每次点击前的 1 次全屏 OCR 抓帧。
+        雪原页点完若未确认选中（第一下被换背景色动效吞掉），**不补点、不拿旧科目
+        面板冒充**，直接返回 None，交给 `handle_subject_select` 在第一轮后统一补一次。
 
         另外带 `after` = 科目页顶栏读到的**训练后精力**（见 `preview_stamina`），
         `fail` = **这个科目自己**的失败率（见 `read_fail_rate`）——每科各一个数，
         不能拿进页第一帧那个科目的数字代表全部（2026-11-16 实跑）。
         """
         name = subject.strip()
-        self.next_frame()
-        box = self.subjects_from_texts(self._ocr_region()).get(name)
-        if box is None:
-            return None
+        if box is None or retry:
+            self.next_frame()
+            box = self.subjects_from_texts(self._ocr_region()).get(name)
+            if box is None:
+                return None
         self.click_box(box, after_sleep=0.15)
         # 点完取一帧（F2，t≈0.15）：**面板增量、失败率都读这一帧**。
         # 2026-11-17 用户口径：0.1 秒时横幅偶尔还没画出来（实测差 0.05 秒），
@@ -2813,12 +2906,17 @@ class TrainingParsersMixin:
         self.next_frame()
         texts = self._ocr_region()
         if self.is_winter_subject_page(texts):
+            if not self._winter_subject_selected(texts, name):
+                self.log_debug(
+                    f"雪原探测「{name}」后未确认选中（可能背景色动效未结束），"
+                    "本次不采数" + ("（补点）" if retry else "（待统一补点）"))
+                return None
             self.log_debug(f"场上角色名：{self.scene_names(texts)}")
             self.dump_subject_frame(name, texts)
             preview = self.analyze_preview(texts, subject=name)
             preview["after"] = self.preview_stamina(texts)
             preview["fail"] = self.read_fail_rate(texts, subject=name)
-            preview.update(self.analyze_winter_subject(texts, name))
+            preview.update(self.analyze_winter_subject(texts, name, icons=cached_icons))
             self.dump_panel_crop(name)
             return preview
         # 2026-12-12：六维文本从整帧 OCR 里取，不再单独裁一块 `attr_gains`
@@ -3791,11 +3889,95 @@ class TrainingParsersMixin:
             value = -value                 # OCR 常吃掉负号
         return {"value": value, "label": label}
 
-    def analyze_winter_subject(self, texts, subject):
-        """把新赛季科目页的建材/属性/小人/温度/周几读成预览补充字段。"""
+    # 出行建材预选浮层三卡的横向范围与标题纵向位置（2026-12-27 1600x900 实拍）：
+    # 左球场 cx≈0.187、中餐车 cx≈0.493、右营舍 cx≈0.800，标题 cy≈0.40、经验 cy≈0.47、获得 cy≈0.71。
+    _WINTER_OUTING_COLS = (
+        ("球场", 0.07, 0.31), ("餐车", 0.37, 0.63), ("营舍", 0.68, 0.93))
+    # 每张卡外侧四角黄角标的四个小窗（x1, y1, x2, y2 归一化）：
+    # 卡片外框约 x: 球场[0.072,0.316] 餐车[0.378,0.622] 营舍[0.684,0.928]，y: 0.209~0.775。
+    _WINTER_OUTING_CARD_X = {"球场": (0.072, 0.316),
+                             "餐车": (0.378, 0.622),
+                             "营舍": (0.684, 0.928)}
+
+    def read_winter_outing_cards(self, texts):
+        """读「出行建材预选」三卡：`{建筑: {lv, cur, need, gain}}`，读不到的字段为 None。"""
+        out = {b: {"lv": None, "cur": None, "need": None, "gain": 0}
+               for b in self.WINTER_BUILDINGS}
+        w, h = max(self.width, 1), max(self.height, 1)
+        for b, x1, x2 in self._WINTER_OUTING_COLS:
+            col = [t for t in (texts or [])
+                   if x1 <= (t.x + t.width / 2) / w < x2
+                   and h * 0.28 <= (t.y + t.height / 2) <= h * 0.76]
+            gains = []
+            for t in sorted(col, key=lambda o: (o.y, o.x)):
+                s = (t.name or "").replace(" ", "")
+                if b in s:
+                    m = re.search(r"Lv\.?\s*(\d+)", s, re.I)
+                    if m:
+                        out[b]["lv"] = int(m.group(1))
+                m = re.fullmatch(r"(\d+)\s*/\s*(\d+)", s)
+                if m:
+                    out[b]["cur"], out[b]["need"] = int(m.group(1)), int(m.group(2))
+                gains.extend(int(g) for g in re.findall(r"\+\s*(\d{1,3})", s))
+            out[b]["gain"] = sum(gains)
+        return out
+
+    def winter_outing_card_selected(self, building):
+        """目标建筑卡的四角黄角标是否点亮（选中=黄角框，未选=0，2026-12-27 实测）。"""
+        frame = getattr(self, "_tick_frame", None)
+        if frame is None:
+            frame = self.frame
+        if frame is None:
+            return False
+        h, w = frame.shape[:2]
+        xl, xr = self._WINTER_OUTING_CARD_X.get(building, (0, 0))
+        if not xl:
+            return False
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        strips = (
+            (xl - 0.013, 0.178, xl + 0.025, 0.235),
+            (xr - 0.025, 0.178, xr + 0.013, 0.235),
+            (xl - 0.013, 0.753, xl + 0.025, 0.808),
+            (xr - 0.025, 0.753, xr + 0.013, 0.808),
+        )
+        pixels = 0
+        for x1, y1, x2, y2 in strips:
+            roi = hsv[int(y1 * h):int(y2 * h), int(x1 * w):int(x2 * w)]
+            if roi.size == 0:
+                continue
+            mask = cv2.inRange(roi, np.array([18, 150, 180]), np.array([38, 255, 255]))
+            pixels += int(np.count_nonzero(mask))
+        # 1600x900 实测：选中卡四角约 1940 黄像素，未选为 0。
+        return pixels >= int(300 * (w * h) / (1600 * 900))
+
+    def winter_preselect_target(self, texts):
+        """底部「预选」黄按钮的点击目标 Box（未点亮返回 None）。
+
+        必须「预选」文字落在底部黄色大按钮框内才算亮，避免点到背景地图上的黄色控件。
+        """
+        pre = self.exact_text(texts, labels.BUTTONS["preselect"])
+        if pre is None:
+            return None
+        from src.tasks.training import pages as page_registry
+        btn = page_registry.bottom_advance_button(self)
+        if btn is None:
+            return None
+        bx, by, bw, bh = btn
+        cx, cy = pre.x + pre.width / 2, pre.y + pre.height / 2
+        if bx <= cx <= bx + bw and by <= cy <= by + bh:
+            return pre
+        return None
+
+    def analyze_winter_subject(self, texts, subject, icons=None):
+        """把新赛季科目页的建材/属性/小人/温度/周几读成预览补充字段。
+
+        `icons` 可由调用方传入首拍已算好的小人表复用（小人归属在建筑等级不变时
+        不随选中变化），None 时才现场重跑识别。
+        """
         buildings = self.read_winter_buildings(texts)
         panel = self.read_winter_panel(texts)
-        icons = self.read_winter_icons(texts)
+        if icons is None:
+            icons = self.read_winter_icons(texts)
         temp = self.read_winter_temperature(texts)
         week = day = None
         current_day = getattr(self, "current_day", None)

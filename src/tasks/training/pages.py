@@ -53,6 +53,9 @@ PRIORITY = {
     "game_title": 10,
     "construction": 20,
     "register_player": 25,
+    # 雪原「出行建材预选」盖在出行地图上：背景有地点名/零用钱，选中卡后还有黄按钮，
+    # 必须排在 result(30)、match_result(65)、weekend_map(66) 之前，避免路由抢走。
+    "winter_outing_pick": 28,
     "result": 30,
     # --- 独有整句标题 ---
     "boost_training": 35,
@@ -120,6 +123,10 @@ EXPECTED_OVERLAPS = {
     # 钓鱼结算页本身带「点击屏幕继续」，popup 的判据也会命中它。
     frozenset(("fishing_result", "popup")),
     frozenset(("park", "park_detail")),
+    # 出行建材预选浮层盖在出行地图上：背景漏出的地点名可能让地图/事件锚点同时命中，
+    # 浮层优先级更高，由它先认领处理。
+    frozenset(("winter_outing_pick", "weekend_map")),
+    frozenset(("winter_outing_pick", "event_choice")),
 }
 
 
@@ -312,6 +319,20 @@ def _is_manuscript_submit(task, texts):
     return task.match_text(texts, "收集到的idea") is not None
 
 
+def _is_winter_outing_pick(task, texts):
+    """雪原「出行建材预选」三选一浮层：独有横幅/底部提示 + 三座建筑名 + 整词「预选」。
+
+    三座建筑名单独不够（休息室/科目页也有），两条独有提示文案才是这页的身份；
+    整词「预选」确保底部按钮已画出来（未淡入时宁可不抢）。
+    """
+    if task.match_text(texts, labels.WINTER_OUTING_PICK_MARKS) is None:
+        return False
+    if task.exact_text(texts, labels.BUTTONS["preselect"]) is None:
+        return False
+    return all(task.match_text(texts, b) is not None
+               for b in ("球场", "餐车", "营舍"))
+
+
 def _is_announcement(task, texts):
     """整页公告：标题「公告」。
 
@@ -346,23 +367,25 @@ def _is_captain_filter(task, texts):
 
 
 def _is_training_hub(task, texts):
-    """训练日主界面：右下角主按钮区写着「训练 / 比赛 / VS」。
+    """训练日主界面：右下角主按钮写着「训练 / 比赛 / VS / 迎战」。
 
-    2026-11-14 实跑：这一页 16 帧掉进 unknown。
-    只看 `main_action` 区域（右下角）—— 全屏的台词里也会出现「比赛」「训练」，
-    用它判会把剧情页抢走。
+    判据在 `parsers.main_button_box`（**唯一来源**）：只认右下角那颗主按钮的
+    精确位置 + 整词 + 字号。2026-12-28 之前用的是 `main_action` 大区域 +
+    包含匹配，那块区域里混着 决定 / MAX / 确定 / 前往比赛 / 六维数字，
+    赛前准备页的「前往比赛」会被当成「比赛」→ 误认成休息室
+    （全量 6170 帧实测 20 帧；收紧后这 20 帧的顺序遍历赢家一个都没变）。
 
     2026-11-15 百目鬼「周六加训」：这一页的「训练」在**上一格**
-    （`extra_train`，平时「休息」的位置），main_action 那一格被「出行」占了。
+    （`second_button`，平时「休息」的位置），主按钮那一格被「出行」占了。
     实拍 `logs/1115-155619_百目鬼剑/events/1115-160121_handle_go_out.jpg`
-    （训练框 1332,548）：只查 main_action 会判成 `go_out` → 整个周六加训被点掉。
+    （训练框 1332,548）：只查主按钮会判成 `go_out` → 整个周六加训被点掉。
     按钮上的彩框只是「里面有彩框科目」，不参与识别。
     """
-    action = task.texts_in_region(texts, "main_action")
-    if task.match_text(action, ("VS", "比赛", "训练", "迎战")) is not None:
+    box = task.main_button_box(texts)
+    if box is not None and box.name.strip() in ("VS", "比赛", "训练", "迎战"):
         return True
-    top = task.texts_in_region(texts, "extra_train")
-    return task.exact_text(top, ("训练",)) is not None
+    second = task.second_button_box(texts)
+    return second is not None and second.name.strip() == "训练"
 
 
 def _is_breath_difficulty(task, texts):
@@ -634,22 +657,29 @@ def _is_training_plan(task, texts):
 
 
 def _is_go_out(task, texts):
-    """周末首页：有「出行」大按钮（地图上没有）。
+    """周末 / 雪原出行首页：右下角**主按钮**写着「出行」。
 
     和 `weekend_map`（出行地图，整框地点名 ≥2）分开 ——
     2026-11-14 拆分：两者是**两个页面**，之前合并导致 42% 的地图帧
     被当成首页（首页有「出行」，地图没有）。
 
-    2026-11-15：百目鬼「周六加训」页也有「出行」，但**上一格是「训练」**——
+    2026-12-28：判据从「全页整词出行」收紧成「主按钮格=出行」，和
+    `_is_training_hub` 共用 `parsers.main_button_box`（唯一来源）。
+    全量 6170 帧实测：含「出行」的 80 帧**全部**落在主按钮格内
+    （0 帧「只在别处」），所以收紧零损失，换来的是「台词/文案里出现出行」
+    再也不会把页面认成出行首页。
+
+    2026-11-15：百目鬼「周六加训」页主按钮也是「出行」，但**第二格是「训练」**——
     那是训练日入口，不是周末首页（实拍 `logs/1115-155619_百目鬼剑/events/
     1115-160121_handle_go_out.jpg`：训练框 1332,548、出行框 1296,702）。
     """
     if len(_short_place_names(texts)) >= 2:
         return False
-    top = task.texts_in_region(texts, "extra_train")
-    if task.exact_text(top, ("训练",)) is not None:
+    box = task.main_button_box(texts)
+    if box is None or box.name.strip() != "出行":
         return False
-    return task.exact_text(texts, ("出行",)) is not None
+    second = task.second_button_box(texts)
+    return second is None or second.name.strip() != "训练"
 
 
 def _choice_buttons(task, texts):
@@ -782,6 +812,20 @@ def _is_event_choice(task, texts):
     if task.match_text(texts, labels.STOCK_PICK_TITLE) is not None:
         return False
     if len(_short_place_names(texts)) >= 2:
+        return False
+    # 比赛进行中（2026-12-27 路由回放发现）：比赛画面里有大量「像选项」的东西 ——
+    # 中央的球员名（`羽田`/`渐入佳境`）、黄色技能卡（`得分高手`）、底部队容栏
+    # （`控卫 羽田 / 分卫 降旗 / 小前 岚山 …`），形态和竖排事件选项一模一样，
+    # 于是这一页被认成事件页 → 路由后去点「渐入佳境」这种**球员名/技能卡**，
+    # 比赛里点这种东西是错的（该点左下角 ▶▶ 快进）。
+    #
+    # 排除条件用**比赛 HUD**（`match_hud` = 左下角 快进/倍速/自动·手动 区域）：
+    # 只有比赛进行中才渲染「自动/手动」，真正的选项页不会有。
+    # 安全核查（2026-12-27，全量 6170 帧）：当前被判成 event_choice 的 286 帧里，
+    # 带比赛 HUD 的正好 18 帧，全是比赛进行中的画面（ground truth=choice.jpg），
+    # 没有真正的选项页被误伤 → 排除条件精准。
+    hud = task.texts_in_region(texts, "match_hud")
+    if task.match_text(hud, ("自动", "手动")) is not None:
         return False
     # 编队 / 战术板页（2026-11-14 路由实测发现）：
     # 这一页的「自动编队 / 保存成功 / 评分奖励」是竖排的**面板标签**，
@@ -959,6 +1003,7 @@ def _is_story_arrow(task, texts):
 
 
 _ANCHORS = {
+    "winter_outing_pick": _is_winter_outing_pick,
     "game_title": _is_game_title,
     "construction": _is_construction,
     "register_player": _is_register_player,

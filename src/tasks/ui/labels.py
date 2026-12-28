@@ -72,11 +72,26 @@ def norm_digits(s):
     return s if s.isdecimal() else None
 
 
-def norm_name(name):
-    """角色名归一化：去稀有度前缀、去间隔点/空格/括号，只留可比对的主体。"""
+# OCR 错字别名 → 角色表规范名。比较/查表统一在 `norm_name` 里归一，
+# 不写进角色表（那张表同时是监控页下拉的数据源，会多出重复角色）。
+NAME_ALIASES = {
+    # 采集脚本把「濑」认成了「漱」；游戏卡片/日历/队长页都是「羽濑川湊」。
+    "羽漱川湊": "羽濑川湊",
+    # 选队长/匹配页 OCR 偶尔把「洺瑶」读成「洛瑶」，真实角色名是「洺瑶」。
+    "洛瑶": "洺瑶",
+}
+
+
+def norm_name(name, aliases=True):
+    """角色名归一化：去稀有度前缀、去间隔点/空格/括号，错字别名归到规范名。
+
+    `aliases=False` 只做基础清洗：`style_for_name` 用错字姓氏（「羽漱川」）匹配
+    前缀时不能被提前改成规范全名（「羽濑川湊」→ 前缀对不上）。
+    """
     s = (name or "").strip()
     s = NAME_RARITY_RE.sub("", s)
-    return NAME_SEPARATORS_RE.sub("", s)
+    s = NAME_SEPARATORS_RE.sub("", s)
+    return NAME_ALIASES.get(s, s) if aliases else s
 
 
 def name_matches(want, name):
@@ -97,7 +112,11 @@ def name_matches_loose(want, name, max_diff=1):
     只用于**商品/卡片名**这种短词：编辑距离 ≤ 1 且长度 ≥ 3 才算命中，
     避免「意识」和「意织」这种短词误配。
     """
-    a, b = norm_name(want), norm_name(name)
+    # 2026-12-26 实拍：丰收补货残名「运拉秘籍」→ 详情标题「运控秘籍+」——
+    # 1 字 OCR 错 + 末尾 +/++ 丢了同时出现，只差 1 字容错会被算成 2 处差异。
+    # 比较前去掉末尾 +/＋（层级后缀由详情标题回填规范名）。
+    a = norm_name(want).rstrip("+＋ ")
+    b = norm_name(name).rstrip("+＋ ")
     if not a or not b:
         return False
     if a in b or b in a:
@@ -164,6 +183,8 @@ WEEKEND_PLACE_DISPLAY = {old: new for new, old in WEEKEND_PLACE_ALIASES.items()}
 # 周末子页面
 # 2026-12-24 雪原越冬：餐厅改名为渔港食堂，选项改为食堂帮厨/渔获搬运
 RESTAURANT_TITLE = ("在餐厅", "桌游GM", "当服务员", "在渔港食堂", "食堂帮厨", "渔获搬运")
+# 雪原越冬「出行建材预选」三选一浮层（点「出行」后弹出，顶部横幅或底部提示任一命中即可）
+WINTER_OUTING_PICK_MARKS = ("今日出行可额外获得建筑材料", "确认出行前可以随时进行调整")
 RESTAURANT_OPTIONS = ("当服务员", "桌游GM", "食堂帮厨", "渔获搬运")
 PARK_TITLE = ("在公园", "干点什么好呢", "野餐")
 PARK_OPTIONS = ("野餐", "划船", "散步")
@@ -627,6 +648,9 @@ BUTTONS = {
     # 全等匹配：**钻石那一行的按钮是钻石图标 + 价格数字，永远不等于「使用」**，
     # 所以这条就是「绝不花钻石」的执行点（见 labels.STAMINA_RECOVER_FORBIDDEN）。
     "use": ("使用",),
+    # 雪原越冬「出行建材预选」底部按钮：选卡前是灰的、选卡后变黄（2026-12-27 实拍）。
+    # 全等匹配：底部提示「确认出行前可以随时进行调整」里不含这个词，但仍走全等更稳。
+    "preselect": ("预选",),
 }
 
 # 「掉字兜底」：键 → (允许的前缀, 该框最大字数)。
