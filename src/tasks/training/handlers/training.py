@@ -290,6 +290,23 @@ class TrainingHandlers:
         self.log_info("度假：点主按钮")
         return True
 
+    def _close_training_plan(self, texts):
+        """关掉日历页：OCR 读到顶部 X 就点它，没读到就点右上角 X 固定坐标。
+
+        2026-12-30 16:48 实跑（`logs/1230-164801_接手/debug/1230-164831_noresp3s`）：
+        这页 OCR 读不出 X，`exit_page` 的 (0.945w, 0.040h) 落在日历弹窗外/顶栏空白上，
+        连点 20 多次关不掉 → 接管 3 次后停任务。
+
+        2026-12-30 主人实拍 1600x900 像素级测量：X 的包围盒 x 1422~1443 / y 153~181，
+        中心 (1432, 166) = (0.895w, 0.185h)。0.945w = 1512，偏右 80px 落在空白上。
+        """
+        box = self.find_exit_control(texts)
+        if box is not None:
+            self.click_box(box, after_sleep=0.8)
+        else:
+            self.click(int(self.width * 0.895), int(self.height * 0.185),
+                       after_sleep=0.8)
+
     def handle_training_plan(self, texts):
         """训练计划（日历）页：读左上角「XX 的训练计划」，定流派，然后关掉日历。
 
@@ -313,7 +330,7 @@ class TrainingHandlers:
                 name = self.read_plan_captain(texts)
                 if name and self.style_for_name(name):
                     self._style_name = name
-            self.exit_page(after_sleep=0.8)
+            self._close_training_plan(texts)
             self.log_debug(f"日历：流派已定（{self.style}）→ 直接关掉")
             return True
         name = self.read_plan_captain(texts)
@@ -328,7 +345,7 @@ class TrainingHandlers:
             self.log_warning(f"训练计划：队长「{name}」不在角色表里 → 先按「{self.style}」跑")
         else:
             self.log_warning("训练计划：没读出队长名字 → 关掉日历，下一拍再试")
-        self.exit_page(after_sleep=0.8)
+        self._close_training_plan(texts)
         return True
 
     def handle_training_day(self, texts):
@@ -899,7 +916,19 @@ class TrainingHandlers:
         # 不再为了「不浪费一天」退而求其次去练低分科目。
         # 2026-11-18：去掉「失败率超限改休息」开关 —— 超限一律休息，不再暴露硬练选项。
         # 2026-12-24：雪原仍按上限严格执行（不再因训练后精力高而放行）。
+        # 2026-12-30 用户口径：第一名失败率**读不到（?%）**时按打分依次往下找第一个
+        # 可读且 ≤ 上限的科目兜底（明确超限有数字仍休息，不凑数）。
         top_fail = (results.get(name) or {}).get("fail")
+        if top_fail is None:
+            backup = next((n for n in sorted(ranked, key=ranked.get, reverse=True)
+                           if n != name
+                           and (results.get(n) or {}).get("fail") is not None
+                           and results[n]["fail"] <= fail_limit), None)
+            if backup is not None:
+                self.log_info(
+                    f"最优科目「{name}」失败率 ?%（读不到）→ 用「{backup}」"
+                    f"（失败率 {results[backup]['fail']}%）兜底")
+                name, top_fail = backup, results[backup]["fail"]
         if top_fail is None or top_fail > fail_limit:
             rates = "、".join(f"{n} {v if v is not None else '?'}%"
                               for n, v in fails.items())
