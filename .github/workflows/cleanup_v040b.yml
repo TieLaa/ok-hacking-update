@@ -1,0 +1,21 @@
+name: cleanup-v040b
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Reset CNB main and delete v0.4.0 tag
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "${CNB_TOKEN:-}"
+          git remote add cnb "https://cnb:${CNB_TOKEN}@cnb.cool/TieLaa/ok-hacking-update.git"
+          git push cnb "c44b0d7953e7b62a9418a218ef231e35d86e21d5:refs/heads/main" --force
+          git push cnb --delete "refs/tags/v0.4.0"
