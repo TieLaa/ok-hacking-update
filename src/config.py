@@ -259,7 +259,7 @@ def _mumu_instance_id(self):
 
 _emulator_base.EmulatorInstanceBase.MuMuPlayer12_id = property(_mumu_instance_id)
 
-version = "0.4.1"
+version = "0.4.2"
 #不需要修改version, Github Action打包会自动修改
 
 gui_config = {
