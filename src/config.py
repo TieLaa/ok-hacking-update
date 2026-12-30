@@ -162,7 +162,7 @@ def _do_refresh_with_fast_pc(self, current=False):
 
 _DeviceManager.do_refresh = _do_refresh_with_fast_pc
 
-version = "0.3.20"
+version = "0.3.21"
 #不需要修改version, Github Action打包会自动修改
 
 gui_config = {
