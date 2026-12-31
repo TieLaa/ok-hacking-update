@@ -554,12 +554,14 @@ class TrainingFlowMixin:
                 self._unknown_count = 0
             self._unknown_count = getattr(self, "_unknown_count", 0) + 1
             if self._unknown_count >= self.UNKNOWN_STOP_TICKS:
-                # 冬季赛季：认不出的页面先记证据；开发版原地等推理，安装版提示后停止
+                # 冬季赛季：认不出的页面先记证据；开发版原地等推理，
+                # 安装版**暂停**等手动推进（2026-12-31 口径：两版都停）——
+                # 暂停时本拍不推进，下一拍顶部 `wait_while_paused()` 挂住。
                 if winter_review.guard_active(self):
                     waited = winter_review.guard_unknown(
                         self, "page", key or "未知页面", texts,
                         detail="未知页面连续多拍无进展")
-                    if waited:
+                    if waited or getattr(self, "paused", False):
                         continue
                 else:
                     self.dump_unknown(texts, "unknown")
@@ -638,6 +640,9 @@ class TrainingFlowMixin:
         self._shop_temp = None              # 最近读到的雪原温度 {value,label}
         self._winter_shop_scan_key = None   # 新版商店翻页扫描：按进店 key 只扫一次
         self._gacha_refresh_pending = False  # 扭蛋转运刷新：上一局刷过后是否还没重判
+        # 每局第一次扭蛋页存证（2026-12-31 用户口径：已收录的卡也要留原图，
+        # 免得主人说「闪一下就跳过了、没存证」时无从查证）。跨局要清。
+        self._gacha_page_dumped = False
         self._arcade_wait_since = 0.0
         self._skip_requested_at = 0.0
         # 选项页复检（2026-12-29 用户口径）：动画没出来 / 进早了 → 这一拍
