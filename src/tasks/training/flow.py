@@ -596,6 +596,11 @@ class TrainingFlowMixin:
         if kind in ("shop", "gacha"):
             codex.reload()
             resolved = codex.known(name)
+            if not resolved and kind == "shop":
+                # 挂起名常是卡面截断残名（超·白神特制饮）：详情标题能归一到
+                # 已登记全名（超·白神特制饮料）时，同样算补齐。
+                resolved = any(codex.known(c.get("name"))
+                               for c in codex.shop_candidates(name))
         else:
             sig = winter_review.resume_signal()
             resolved = (sig.get("kind") == kind and sig.get("name") == name)
@@ -625,7 +630,6 @@ class TrainingFlowMixin:
         self._abort_reason = None
         self._force_rest = False
         self._shop_day = None
-        self._shop_aligned = False
         self._shop_try_key = None
         self._shop_try_count = 0
         self._shop_seen = False
@@ -633,12 +637,10 @@ class TrainingFlowMixin:
         self._shop_stock = None             # 待买清单（货架快照，跨天留到下次上新）
         self._shop_day_kind = None          # 今天训练日/比赛日/周末（现场读，按日期键）
         self._shop_parse = None             # 最近一次商店卡片解析信息（完整性门禁）
-        self._shop_incomplete_ticks = 0     # 商店卡片连续不完整拍数
         self._shop_detail_cache = None      # 未登记商品详情缓存（跨局清）
         self._shop_frozen_names = set()     # 新版冻卡：跳过名单（不释放，升温到寒冷时忽略）
         self._shop_title_miss = {}          # 买前标题对不上重试计数（按商品名）
         self._shop_temp = None              # 最近读到的雪原温度 {value,label}
-        self._winter_shop_scan_key = None   # 新版商店翻页扫描：按进店 key 只扫一次
         self._gacha_refresh_pending = False  # 扭蛋转运刷新：上一局刷过后是否还没重判
         # 每局第一次扭蛋页存证（2026-12-31 用户口径：已收录的卡也要留原图，
         # 免得主人说「闪一下就跳过了、没存证」时无从查证）。跨局要清。
@@ -659,6 +661,7 @@ class TrainingFlowMixin:
         # 卡住判据的计数器（同一天在休息室/校门口点了几下）：换局必须清，
         # 否则上一局攒到 90 多次的计数会带进新的一局，开局就误判「卡住」
         self.reset_day_home()
+        self._last_known_day = None
         # 本局收账标记（「训练评分」弹层读到分 → `_round_done`）必须每局清干净，
         # 否则第二局开局就自己判「本局结束」（2026-11-04 加）
         self._round_done = False
@@ -1465,7 +1468,9 @@ class TrainingFlowMixin:
              周五能进出行地图（`training_day_action` 的例外分支）；
           2. **第4周周三挑科目**：要求「训练后精力 ≥ 这个值」（`stamina_gate_day`）；
           3. **商店流周五**：要求训练后精力 ≥ `rest.friday_after_threshold`
-             （2026-12-26 用户口径：≥25 就练，<25 休息）。
+             （2026-12-26 用户口径：≥25 就练，<25 休息）；
+          4. **训练流周五**：要求训练后精力 ≥ `rest.friday_training_after_threshold`
+             （2027-01-01 用户口径：≥50 就练，<50 或读不到休息，保周六/周日加训）。
         2026-11-17 用户口径：周四硬阈值 60 → 50（与基础阈值相同，等于周四
         不再比平时早休息 10 点）。
         用户 2026-11-04：**扭蛋流 / 小游戏流**在周四有硬阈值 **50**
@@ -1481,6 +1486,8 @@ class TrainingFlowMixin:
             return max(base, int(params.rest.thursday_threshold))
         if day == "五" and style.friday_after_gate:
             return int(params.rest.friday_after_threshold)
+        if day == "五" and style.friday_training_gate:
+            return int(params.rest.friday_training_after_threshold)
         return base
 
     def stamina_gate_day(self, texts=None):
@@ -1492,7 +1499,9 @@ class TrainingFlowMixin:
             （1115 实跑：周三 73 → 练完 33 → 周四休息）；
           - **商店流每周五**（`Style.friday_after_gate`，2026-12-19）：保住周末
             探卡池 + 餐厅打工的精力；门槛 2026-12-26 起单列为 `rest.friday_after_threshold` = 25
-            （≥ 25 即可，和打工只需 25 精力对齐）。
+            （≥ 25 即可，和打工只需 25 精力对齐）；
+          - **训练流每周五**（`Style.friday_training_gate`，2027-01-01）：保周六/周日
+            的加训精力，门槛 `rest.friday_training_after_threshold` = 50（≥ 50 才练）。
 
         只看排第一的科目（2026-11-17 用户口径：不换第二名凑数，也不为这一天
         额外全探六个科目）；调用方判「训练后精力不达标或读不到 → 休息」。
@@ -1500,5 +1509,7 @@ class TrainingFlowMixin:
         week, day = self.current_day(texts)
         if week == 4 and day == "三":
             return True
-        return bool(day == "五"
-                    and styles.style_spec(self.style).friday_after_gate)
+        if day != "五":
+            return False
+        style = styles.style_spec(self.style)
+        return bool(style.friday_after_gate or style.friday_training_gate)
